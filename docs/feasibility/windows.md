@@ -3,7 +3,7 @@
 **Gate unresolved.** This note separates documented API capabilities,
 probe-enforced policy, and native observations. The initial implementation
 was prepared on a Linux executor without a .NET SDK or Windows runtime.
-The first Windows CI smoke succeeded; hardware/race observations need manual qualification.
+Windows CI smoke and substantial desktop virtual-loopback qualification succeeded; the critical identity race remains unresolved.
 Neither a successful native smoke nor a successful state self-test qualifies
 the complete backend.
 
@@ -161,6 +161,62 @@ there is no test of open, I/O, removal/re-add, or callback/port teardown
 under active traffic. Subsequent evidence-only changes do not alter
 the tested build/code or require a new P1 workflow run.
 
+## Desktop manual observations (Windows 10 x64)
+
+User's unpackaged desktop: Windows 10 build 19045, SDK 10.0.402,
+.NET runtime 10.0.16 x64, Stopwatch frequency 10 MHz, package status 15700,
+RoInitialize S_FALSE. Successful Release build and both watcher starts,
+enumerations and stops. Initial inventory had zero inputs and one built-in
+output; no physical MIDI hardware. The user then installed loopMIDI solely
+as an explicit qualification fixture (provider version not yet recorded).
+VMPK used as interactive event generator; separate WinMM PowerShell stimulus
+supplied exact bytes. None is a proposed library dependency.
+
+- T1 desktop native build/start/stop: pass; desktop projection package version
+  and local self-test invocation not supplied (CI qualified both).
+- T2 core topology: pass; live Added/Updated/Removed for both directions,
+  stable unrelated tokens, two outputs both named MIDI with distinct full
+  native IDs. Unicode/explicit rename not exercised.
+- T3: pass on loopback. VMPK generated 86 observed channel messages in order.
+  Separate WinMM stimulus accepted exactly the nine specified messages and
+  20 identical Note Ons; receiver reproduced all 29 in order, consecutive
+  connection sequence 119–147. Burst: 8 share one native timestamp, 12 share
+  the next; first-to-last managed ingress 923.4 microseconds. No implication
+  of wire latency or callback ordering across concurrent native callbacks.
+- T4: pass on loopback. Second independent WinRT receiving process observed
+  C0 00 and CF 7F on A; C0 01 and CF 7E on B; distinct same-named output IDs
+  selected exactly. Four out-of-range commands, unknown connection, closed
+  connections and a live input connection all rejected without native calls.
+  No unsolicited traffic in the supplied trace. Separate process, not an
+  independent receiving API.
+- T5: pass for observed removal/reappearance. The originally deleted default
+  loopMIDI port's full input and output IDs were reused by a differently named
+  incarnation; later repeated deletion/recreation reused the immediately
+  preceding IDs. Old tokens rejected even when full IDs present again.
+  Open A connections terminal on removal; fresh explicit connections required
+  for subsequent delivery, with new receive sequence starting at 1. B's
+  unrelated live connection continued receiving. No suppressed callbacks
+  observed in the supplied excerpts; old native handles explicitly disposed
+  successfully. This does not establish a universal native non-retargeting
+  guarantee before loss is observed.
+- T6a/b: pass for local guards only. 30-second pre-open delay with removal
+  observed -> rejection before any native call. 30-second post-result delay
+  on input with removal observed -> candidate not published, terminal and
+  native disposal successful. No actual overlap with FromIdAsync established.
+- T6c: receiver observed a different-named replacement using the exact
+  same IDs within about 5.6 s. In a subsequent timed-delay trial, sender
+  selected old output presence, FromIdAsync succeeded and published connection
+  8 about 8.17 s before the artificially delayed removal terminalized it;
+  the queued Add then assigned a fresh token with the same full ID.
+  Remote desktop latency prevented sending before removal was applied; the
+  independent receiver excerpt for that specific open is not yet supplied.
+  This is a stale-selection publication under synthetic local delay,
+  not yet proof of replacement delivery or naturally delayed native events.
+  Added manual hold/release controls for one watcher direction and compact
+  inventory to remove the time pressure; qualification pending.
+- T7 outstanding; T8 absent physical hardware and local stale rejection
+  observed, actual native open/send failure paths outstanding.
+
 ## Qualification ledger
 
 Local executor is Linux and has no dotnet command. No WinRT code executed
@@ -169,13 +225,13 @@ Windows desktop for device and timing behavior. See the README for commands.
 
 | Requirement | Classification | Next evidence |
 | --- | --- | --- |
-| Unpackaged x64 activation and watcher start/stop | Observed passing on Windows Server CI; actual desktop pending | T1 desktop |
-| ID-based directional enumeration/open and watcher lifecycle | Documented API | T2 actual topology/duplicate names, T5 |
-| Presence invalidation and byte validation | Implemented local guards, CI self-test passed (not native qualification) | T3–T5 |
-| ID stability and reuse across removal/device replacement | Unverified, no persistent-identity claim | T2, T5, T6 physical or controlled virtual fixtures |
+| Unpackaged x64 activation and watcher start/stop | Observed passing on Windows Server CI and Windows 10 desktop | Desktop projection package version/local self-test |
+| ID-based directional enumeration/open and watcher lifecycle | Documented API; observed passing stable topology and duplicate-name selection | Unicode/rename not exercised |
+| Presence invalidation and byte validation | CI self-test plus observed T3–T5 guards and I/O | T6 critical delayed observation |
+| ID stability and reuse across removal/device replacement | Actual full-ID reuse observed (same and different names); no persistent-identity claim | T6 stale delivery and physical fixtures |
 | Atomic observed-presence + native open | Not provided by documented API; strict guarantee unestablished | T6 actual overlap; independent observation; distinguish synthetic delay |
-| Output acceptance, error after disconnect | Documented SendBuffer/RO_E_CLOSED; exact physical delivery and races unverified | T4/T5/T6/T8 independent receiver |
-| Raw bytes, callback timing, identical events/order | Documented RawData, probe records copy and local order; OS behavior unverified | T3 exact external source + burst |
+| Output acceptance, error after disconnect | Documented; exact virtual delivery observed in separate receiver; native errors/races unverified | T6/T8 |
+| Raw bytes, callback timing, identical events/order | Exact independent 29-message stimulus observed in order, identical burst preserved | Concurrent native callback ordering remains unverified |
 | Independent loss/close, stale callback behavior and teardown | Local guards implemented; watcher Stopped completion documented; native port quiescence unverified | T5/T7 stress, stop during receive/open |
 | Empty inventory vs failure vs null/exception | Empty input inventory observed; native failure paths unverified | T8 |
 | Neutral-TFM and six-RID deployment | Unverified, not in implementation scope | C1/B2/Q1 (arm64 runtime separate) |

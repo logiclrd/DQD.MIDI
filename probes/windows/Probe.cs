@@ -19,6 +19,7 @@ internal sealed class Probe(Trace trace) : IAsyncDisposable
 		public TypedEventHandler<DeviceWatcher, DeviceInformationUpdate>? Updated, Removed;
 		public TypedEventHandler<DeviceWatcher, object>? Completed, Ended;
 		public bool StopRequested;
+		public readonly RemovalHold RemovalHold = new();
 	}
 
 	private sealed class Connection(ConnectionState state)
@@ -178,11 +179,21 @@ internal sealed class Probe(Trace trace) : IAsyncDisposable
 	private void Removed(Watch w, DeviceInformationUpdate update)
 	{
 		// Explicit fault injection only; normal mode is zero. Never use delay to claim safety.
-		int delay = Volatile.Read(ref removeDelay);
-		if (delay > 0)
+		if (w.RemovalHold.Capture() is Task held)
 		{
-			trace.Log("synthetic-remove-delay", new { w.Direction, update.Id, delay });
-			Thread.Sleep(delay);
+			trace.Log("synthetic-remove-held", new { w.Direction, update.Id });
+			// Do not hold the state lock while waiting. CLI and other watcher stay usable.
+			held.GetAwaiter().GetResult();
+			trace.Log("synthetic-remove-resumed", new { w.Direction, update.Id });
+		}
+		else
+		{
+			int delay = Volatile.Read(ref removeDelay);
+			if (delay > 0)
+			{
+				trace.Log("synthetic-remove-delay", new { w.Direction, update.Id, delay });
+				Thread.Sleep(delay);
+			}
 		}
 
 		lock (gate)
@@ -246,6 +257,48 @@ internal sealed class Probe(Trace trace) : IAsyncDisposable
 			trace.Log("list-end", new { devices = devices.Count, connections = connections.Count,
 				inStopped = inventory.IsStopped(Direction.In), outStopped = inventory.IsStopped(Direction.Out) });
 		}
+	}
+
+	public void Brief()
+	{
+		lock (gate)
+		{
+			foreach (var (key, d) in devices)
+				trace.Log("port", new { direction = key.Item1.ToString(),
+					token = inventory.Find(key.Item1, key.Item2)?.Token, d.Name, d.Id });
+			foreach (var c in connections.Values.Where(c => c.State.Live(inventory)))
+				trace.Log("live-connection", new { connection = c.State.Id,
+					token = c.State.Presence.Token, direction = c.State.Presence.Direction.ToString() });
+			trace.Log("brief-end");
+		}
+	}
+
+	public void HoldRemove(Direction direction)
+	{
+		var w = watches.Single(w => w.Direction == direction);
+		lock (gate)
+		{
+			if (stopping || inventory.IsStopped(direction))
+				throw new InvalidOperationException("Cannot hold removal on a stopped watcher.");
+			if (!w.RemovalHold.Arm())
+				throw new InvalidOperationException("Removal is already held for that direction.");
+			trace.Log("synthetic-remove-hold-armed", direction);
+		}
+	}
+
+	public void ReleaseRemove(Direction direction)
+	{
+		var w = watches.Single(w => w.Direction == direction);
+		lock (gate)
+			ReleaseRemove(w, "explicit");
+	}
+
+	// Called under the state lock; never wait on the callback here.
+	private void ReleaseRemove(Watch w, string reason)
+	{
+		bool armed = w.RemovalHold.Capture() != null;
+		trace.Log("synthetic-remove-hold-release-request", new { w.Direction, reason, armed });
+		w.RemovalHold.Release();
 	}
 
 	public void DelayRemove(int milliseconds)
@@ -544,6 +597,9 @@ internal sealed class Probe(Trace trace) : IAsyncDisposable
 			InvalidateDirection(direction, "watcher-stop-request");
 			w.Ready.TrySetResult(false);
 			trace.Log("watcher-stop-request", direction);
+			// Never leave an artificially blocked callback waiting for Stopped.
+			if (w.RemovalHold.Capture() != null)
+				ReleaseRemove(w, "watcher-stop");
 		}
 
 		var native = w.Native;

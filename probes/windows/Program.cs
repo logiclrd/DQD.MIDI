@@ -74,9 +74,10 @@ internal static class Program
 
 		Console.Error.WriteLine("""
 			Commands (presence tokens are process-local, not ordinals):
-			list | wait | open TOKEN [PRE_MS [POST_MS]] | jobs | join
+			list | brief | wait | open TOKEN [PRE_MS [POST_MS]] | jobs | join
 			pc CONNECTION CHANNEL PROGRAM | close CONNECTION
 			stress TOKEN COUNT HOLD_MS | delay-remove MS
+			hold-remove in|out | release-remove in|out
 			stop in|out | stop | quit
 			Output PC only targets a deliberately selected safe endpoint.
 			quit or EOF stops and closes all ports; --smoke never opens/sends.
@@ -95,6 +96,7 @@ internal static class Program
 				{
 					case ["quit"]: return 0;
 					case ["list"]: probe.List(); break;
+					case ["brief"]: probe.Brief(); break;
 					case ["wait"]: await probe.WaitInventory(); break;
 					case ["jobs"]: probe.ListJobs(); break;
 					case ["join"]: await probe.Join(); break;
@@ -110,6 +112,10 @@ internal static class Program
 						probe.Stress(long.Parse(token), Number(count, 10000), Number(hold, 30000)); break;
 					case ["delay-remove", var milliseconds]:
 						probe.DelayRemove(Number(milliseconds, 30000)); break;
+					case ["hold-remove", "in"]: probe.HoldRemove(Direction.In); break;
+					case ["hold-remove", "out"]: probe.HoldRemove(Direction.Out); break;
+					case ["release-remove", "in"]: probe.ReleaseRemove(Direction.In); break;
+					case ["release-remove", "out"]: probe.ReleaseRemove(Direction.Out); break;
 					case ["stop", "in"]: await probe.StopDirection(Direction.In); break;
 					case ["stop", "out"]: await probe.StopDirection(Direction.Out); break;
 					case ["stop"]: await probe.Stop(); break;

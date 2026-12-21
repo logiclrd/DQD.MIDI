@@ -62,6 +62,42 @@ internal sealed class ConnectionState(long id, Presence presence)
 	public long? Receive(Inventory inventory) => Live(inventory) ? ++Sequence : null;
 }
 
+// Probe-only, deliberately blocks a Removed callback before state mutation.
+// Capture a single hold epoch so releasing and rearming cannot strand an earlier waiter.
+internal sealed class RemovalHold
+{
+	private readonly object gate = new();
+	private TaskCompletionSource<bool>? release;
+
+	public bool Arm()
+	{
+		lock (gate)
+		{
+			if (release != null)
+				return false;
+			release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+			return true;
+		}
+	}
+
+	public Task? Capture()
+	{
+		lock (gate) return release?.Task;
+	}
+
+	public bool Release()
+	{
+		lock (gate)
+		{
+			if (release == null)
+				return false;
+			release.TrySetResult(true);
+			release = null;
+			return true;
+		}
+	}
+}
+
 internal static class MidiBytes
 {
 	public static byte[] ProgramChange(int channel, int program)
@@ -96,6 +132,20 @@ internal static class SelfTests
 			if (!condition)
 				throw new InvalidOperationException(message);
 		}
+
+		var hold = new RemovalHold();
+		Check(hold.Capture() == null && !hold.Release(), "initially unarmed removal hold");
+		Check(hold.Arm() && !hold.Arm(), "one removal hold epoch");
+		var held = hold.Capture()!;
+		Check(!held.IsCompleted && hold.Capture() == held, "callbacks capture same hold epoch");
+		Check(hold.Release() && held.IsCompletedSuccessfully && hold.Capture() == null,
+			"release completes the captured epoch");
+		Check(hold.Arm(), "rearm after release");
+		var rearmed = hold.Capture()!;
+		Check(rearmed != held && !rearmed.IsCompleted && held.IsCompletedSuccessfully,
+			"rearm cannot strand a released callback");
+		Check(hold.Release() && rearmed.IsCompletedSuccessfully && !hold.Release(),
+			"repeat release is safe");
 
 		var inventory = new Inventory();
 		var a = inventory.Add(Direction.In, "same")!;

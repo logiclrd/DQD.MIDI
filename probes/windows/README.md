@@ -51,12 +51,15 @@ and deliberately allocates; keep sessions finite.
 | Command | Behavior |
 | --- | --- |
 | `wait`, `list` | Wait up to 20 seconds for initial inventory; log current endpoints and all connection histories. |
+| `brief` | Compact endpoint tokens, names and full IDs; live connection IDs only. Use `list` for complete properties and history. |
 | `open TOKEN [PRE_MS [POST_MS]]` | Select the exact process-local presence token immediately; start asynchronous attempt, with optional delays before the native call and after the returned result. |
 | `jobs`, `join` | Count pending open/stress jobs; wait for them to finish (does not stop watchers). |
 | `pc CONNECTION CHANNEL PROGRAM` | Explicit validated Program Change on that specific live output connection; zero-based parameters. |
 | `close CONNECTION` | Retire connection, unregister receive handler, dispose native port; never reopen. |
 | `stress TOKEN COUNT HOLD_MS` | Repeat open/close of a captured input selection in background, hold each connection for given duration; no MIDI sends; complete count and duration reported. |
 | `delay-remove MS` | Synthetic experiment only: hold the Removed callback before it updates bookkeeping. Default 0; reset with `delay-remove 0`. |
+| `hold-remove in`, `hold-remove out` | Synthetic experiment only: suspend Removed callbacks for one direction before state mutation until explicit release. Arm before removing the fixture. |
+| `release-remove in`, `release-remove out` | Resume held removal callbacks and disarm that direction. Stop/quit/EOF also release their held directions automatically. |
 | `stop in`, `stop out` | Permanently retire one direction and close its ports. Other watcher/ports remain active. |
 | `stop`, `quit` | Retire all directions and ports, wait for pending opens to finish and dispose any rejected candidates; quit exits. |
 
@@ -147,6 +150,21 @@ No ports in either direction is a legitimate T1/T8 observation, not I/O proof.
   output on both old and replacement receivers; first compare `pc` only
   when explicitly selected and safe. This intentionally delays **local**
   watcher delivery; results are conditional and not typical timing.
+  For slow remote desktop/control, use two probe processes and
+  `delay-remove 0`, then `hold-remove out` on the sender before deleting the
+  selected isolated virtual port. The sender must log `synthetic-remove-held`
+  for the original ID. The independent receiver (no hold) observes removal
+  and recreation; use `brief` to find and explicitly open its replacement
+  input. If the native output ID was reused, attempt open with the old
+  sender token and, only if published and both possible targets are safe
+  loopbacks, explicitly send a distinctive PC. Compare delivery against both
+  receivers and ingress times. `release-remove out` resumes sender processing;
+  do not leave the hold armed. The held callback blocks before its state lock,
+  not an OS guarantee; its same-direction later notifications may be queued.
+  Manual hold takes precedence over the timed delay for a captured hold epoch.
+  Stop/quit/EOF disarm held directions before native watcher-stop waits.
+  Confirm release and stop behavior separately; self-test verifies hold epoch
+  semantics only, not native watcher behavior.
   Reset `delay-remove 0`. If any suspicious output reaches a replacement,
   record it immediately and stop the experiment. Same ID alone cannot
   prove no misrouting; if no controlled replacement or late natural
