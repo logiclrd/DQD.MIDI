@@ -260,16 +260,32 @@ supplied exact bytes. None is a proposed library dependency.
   disposed successfully; connection 2 published 15.706 ms after terminal,
   jobs pending=0, first receive 8.467 ms after publication at sequence 1,
   then consecutive receives with approximately 16 ms intervals. No further
-  command required. User reports reducing stimulus to ~5/s for readable
-  output, but the supplied excerpt shows ~63/s; measurements describe the
-  excerpt, not the whole run. Follow-up retains the user's UI/reader isolation,
+  command required. The original ~63/s stimulus was inadvertently retained because the old
+  PowerShell ad hoc compiled type was still loaded; user confirmed this. Follow-up retains the user's UI/reader isolation,
   restores asynchronous buffered trace and serialization ordering, real async
   command waits and redirected/CI-compatible compact JSON. Regression test
   checks commands do not execute on blocking reader, trace order and stop.
-  Follow-up build/runtime CI pending; output-close receive check remains.
-- T7c direction/context stop under traffic with a pending open remains
-  outstanding. T8 absent physical hardware and local stale rejection
-  observed, actual native open/send failure paths outstanding.
+  Follow-up Windows CI passed on `85214e0b38698d0361d4ea78a6e61a822688cf2b`
+  (run 50854062800). Final desktop T7b **PASS**: separate C input (connection 1)
+  and B output (2); close B between C receive sequences 32/33 with normal
+  200.217 ms ingress interval. Close C at sequence 52, native dispose succeeds,
+  explicit reopen publishes connection 3 after 5.707 ms; first new receive
+  sequence 1 arrives 200.446 ms after old last receive, consistent with ~5 Hz
+  stimulus and no missing interval. No subsequent command was necessary.
+- T7c: shutdown and pending-open checks **PASS**. Active C input connection 3,
+  independent B output connection 4; attempt 5 native open succeeded before
+  input watcher stop, held in 30 s post-native delay. Input terminal at receive
+  278, watcher Stopped acknowledged, connection 3 disposed successfully in
+  8.736 ms from command; no further receives in the supplied trace. Candidate 5
+  rejected after delay and disposed unpublished, with zero delivered receives.
+  Output 4 remained live until context-stop terminal; output watcher stopped,
+  native disposal successful, context-stop completed failed=false, jobs pending=0.
+  Both old presence tokens and PC on retired connection rejected, quit logged.
+  Intermediate PC acceptance with input watcher stopped was not shown; fold
+  that final directional usability check into T8. No actual native-call
+  cancellation or callback quiescence established; pending open was artificially
+  delayed after native result. T8 absent physical hardware and local stale
+  rejection observed, actual native open/send failure paths outstanding.
 
 ## Qualification ledger
 
@@ -286,14 +302,14 @@ Windows desktop for device and timing behavior. See the README for commands.
 | Atomic observed-presence + native open | Not provided by documented API; strict guarantee violated in T6c under synthetic delay | Natural incidence and actual native interval overlap unverified |
 | Output acceptance, error after disconnect | Documented; exact virtual delivery observed in separate receiver; native errors/races unverified | T6/T8 |
 | Raw bytes, callback timing, identical events/order | Exact independent 29-message stimulus observed in order, identical burst preserved | Concurrent native callback ordering remains unverified |
-| Independent loss/close, stale callback behavior and teardown | Local guards implemented; watcher Stopped completion documented; native port quiescence unverified | T7a stress passed; T7b rapid reopen passed; independent output-close receive check and T7c stop during receive/open pending |
+| Independent loss/close, stale callback behavior and teardown | Local guards implemented; watcher Stopped completion documented; native port quiescence unverified | T7a/b passed; T7c shutdown/pending-open passed; half-stopped output PC acceptance outstanding (T8) |
 | Empty inventory vs failure vs null/exception | Empty input inventory observed; native failure paths unverified | T8 |
 | Neutral-TFM and six-RID deployment | Unverified, not in implementation scope | C1/B2/Q1 (arm64 runtime separate) |
 
 ## Provisional recommendation to Arc Direction
 
 WinRT is a viable candidate **with a documented limitation**, subject to
-remaining T7/T8 qualification and Arc Direction's acceptance of the adjusted
+remaining T7c directional usability/T8 qualification and Arc Direction's acceptance of the adjusted
 contract. T6c demonstrated that delayed local removal processing can allow
 an explicit stale selection to open and send to a replacement endpoint using
 the same native ID. A presence token identifies an observed incarnation, not
