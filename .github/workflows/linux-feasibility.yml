@@ -1,0 +1,42 @@
+name: Linux feasibility
+on:
+  push:
+    paths:
+      - 'probes/linux/**'
+      - '.github/workflows/linux-feasibility.yml'
+  pull_request:
+    paths:
+      - 'probes/linux/**'
+      - '.github/workflows/linux-feasibility.yml'
+  workflow_dispatch:
+
+jobs:
+  linux-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install probe build prerequisites
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config g++
+      - name: Build and local representation qualification
+        run: bash probes/linux/run.sh selftest
+      - name: Native fixture attempt (availability is not I/O qualification)
+        shell: bash
+        run: |
+          set +e
+          bash probes/linux/run.sh suite
+          rc=$?
+          set -e
+          if [[ $rc == 77 ]]; then
+            echo '::notice::ALSA sequencer unavailable: native virtual I/O tests NOT EXECUTED.'
+            echo 'Native suite unavailable (exit 77); requires real sequencer on desktop.' >> "$GITHUB_STEP_SUMMARY"
+          elif [[ $rc != 0 ]]; then
+            exit "$rc"
+          else
+            echo 'Native suite assertions completed; consult LIMITATION and UNEXERCISED log records.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-feasibility-logs
+          path: probes/linux/artifacts/*.log
