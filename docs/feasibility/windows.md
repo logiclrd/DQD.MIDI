@@ -223,7 +223,38 @@ supplied exact bytes. None is a proposed library dependency.
   Document the residual race rather than add arbitrary waits/name fallback.
   Arc Direction must ratify the final contract; actual FromIdAsync overlap
   remains unverified.
-- T7 outstanding; T8 absent physical hardware and local stale rejection
+- T7a: pass on dedicated bare-metal Windows 10 desktop (Ryzen 9 3900X,
+  X570, 32 GB DDR4, high-latency remote desktop). Independent WinMM
+  timed stimulus accepted 3,808 identical Note Ons in 60.005146 s (~63.46/s).
+  Stress completed 100/100 sequential 100 ms open/close cycles in
+  10,078.4854 ms; 625 receives inferred from contiguous trace event count,
+  six or seven per cycle in the supplied excerpts. No native dispose failures
+  or post-terminal receives observed in the supplied trace; not a full
+  machine-parsed log.
+- T7b: output close, old-output PC rejection and fresh independent output
+  acceptance observed; no independent delivery proof for those PCs. Same
+  endpoint concurrent connections 104/105 and 104/106 received together;
+  closing either the newer or older connection left the other receiving
+  during the same stimulus. A rapid close/reopen/join caused apparent
+  silence on 104 and again on 107; open 105 revived both 104/105, whose
+  native timestamp increments were ~15–16 ms while adjacent managed
+  ingress timestamps were separated by microseconds. For 107, close 106
+  terminal to fresh publication took 1.342 ms; native open succeeded and
+  thread 16 logged both publication and the join result, having previously
+  received MIDI for 106. The user then began new stimulus and commanded
+  an unrelated input open with 30-second pre-native delay followed by
+  join: 107 began receiving immediately, before another native open.
+  Strong evidence of command-interpreter starvation, rather than a need to
+  reopen the MIDI driver: the original async command loop could resume inline
+  on a WinRT completion thread and block it in Console.ReadLine. This is an
+  inferred mechanism, not a captured native stack. Corrected diagnostic
+  interpreter uses synchronous waits only on the dedicated MTA main thread,
+  preserving async probe jobs and callbacks. Added logged thread invariant
+  and no-traffic interactive CI regression; focused manual close/reopen
+  and output-close receive requalification pending. Not evidence of a
+  native port-lifetime bug.
+- T7c direction/context stop under traffic with a pending open remains
+  outstanding. T8 absent physical hardware and local stale rejection
   observed, actual native open/send failure paths outstanding.
 
 ## Qualification ledger
@@ -241,7 +272,7 @@ Windows desktop for device and timing behavior. See the README for commands.
 | Atomic observed-presence + native open | Not provided by documented API; strict guarantee violated in T6c under synthetic delay | Natural incidence and actual native interval overlap unverified |
 | Output acceptance, error after disconnect | Documented; exact virtual delivery observed in separate receiver; native errors/races unverified | T6/T8 |
 | Raw bytes, callback timing, identical events/order | Exact independent 29-message stimulus observed in order, identical burst preserved | Concurrent native callback ordering remains unverified |
-| Independent loss/close, stale callback behavior and teardown | Local guards implemented; watcher Stopped completion documented; native port quiescence unverified | T5/T7 stress, stop during receive/open |
+| Independent loss/close, stale callback behavior and teardown | Local guards implemented; watcher Stopped completion documented; native port quiescence unverified | T7a stress passed; T7b harness fix requalification and T7c stop during receive/open pending |
 | Empty inventory vs failure vs null/exception | Empty input inventory observed; native failure paths unverified | T8 |
 | Neutral-TFM and six-RID deployment | Unverified, not in implementation scope | C1/B2/Q1 (arm64 runtime separate) |
 
