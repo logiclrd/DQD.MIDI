@@ -14,7 +14,8 @@ internal static class Program
 	[DllImport("kernel32.dll")]
 	private static extern int GetCurrentPackageFullName(ref uint length, IntPtr name);
 
-	static Lock _consoleSync = new Lock();
+	static readonly Lock _consoleSync = new Lock();
+	static bool _interactiveConsole;
 	static (int Row, int Column) _logCursorPosition = (1, 0);
 
 	[MTAThread]
@@ -33,14 +34,18 @@ internal static class Program
 			return 2;
 		}
 
-		Console.Clear();
-		Console.SetCursorPosition(0, Console.BufferHeight - 1);
-
-		_logCursorPosition.Row = Console.BufferHeight - 2;
+		// Smoke and redirected sessions retain ordinary newline-delimited stdout.
+		_interactiveConsole = args.Length == 0 && !Console.IsInputRedirected && !Console.IsOutputRedirected;
+		if (_interactiveConsole)
+		{
+			Console.Clear();
+			Console.SetCursorPosition(0, Console.BufferHeight - 1);
+			_logCursorPosition.Row = Console.BufferHeight - 2;
+		}
 
 		uint length = 0;
 		int package = GetCurrentPackageFullName(ref length, IntPtr.Zero);
-		Console.WriteLine($"Host: OS={Environment.OSVersion}; runtime={RuntimeInformation.FrameworkDescription}; " +
+		LogOutput($"Host: OS={Environment.OSVersion}; runtime={RuntimeInformation.FrameworkDescription}; " +
 			$"process={RuntimeInformation.ProcessArchitecture}; OS arch={RuntimeInformation.OSArchitecture}; " +
 			$"64bit={Environment.Is64BitProcess}; Stopwatch.Frequency={Stopwatch.Frequency}; " +
 			$"package status={package} (15700=unpackaged, 122=package identity present)");
@@ -66,24 +71,29 @@ internal static class Program
 		finally { RoUninitialize(); }
 	}
 
-	static Channel<string> _consoleInput = Channel.CreateUnbounded<string>();
+	static readonly Channel<string> _consoleInput = Channel.CreateUnbounded<string>(
+		new UnboundedChannelOptions { SingleReader = true, SingleWriter = true, AllowSynchronousContinuations = false });
 
-	static void ConsoleInputThread()
+	static void ConsoleInputThread(Trace trace)
 	{
-		while (true)
+		trace.Log("command-reader-started");
+		try
 		{
-			string? line = ConsoleReadLine();
-
-			if (line == null)
-				break;
-
-			_consoleInput.Writer.TryWrite(line);
+			while (true)
+			{
+				// Never require a console screen buffer when stdin/stdout are redirected.
+				string? line = _interactiveConsole ? ConsoleReadLine() : Console.ReadLine();
+				if (line == null)
+					break;
+				_consoleInput.Writer.TryWrite(line);
+			}
+			_consoleInput.Writer.TryComplete();
 		}
-
-		_consoleInput.Writer.Complete();
+		catch (Exception ex)
+		{
+			_consoleInput.Writer.TryComplete(ex);
+		}
 	}
-
-	static readonly string Spaces = new string(' ', 500);
 
 	public static string? ConsoleReadLine()
 	{
@@ -99,7 +109,7 @@ internal static class Program
 				lock (_consoleSync)
 				{
 					Console.CursorLeft = 0;
-					Console.Write(Spaces.AsSpan().Slice(0, Console.BufferWidth - 1));
+					Console.Write(new string(' ', Console.BufferWidth - 1));
 					Console.CursorLeft = 0;
 				}
 
@@ -152,6 +162,11 @@ internal static class Program
 
 	static void LogOutput(string text)
 	{
+		if (!_interactiveConsole)
+		{
+			Console.WriteLine(text);
+			return;
+		}
 		lock (_consoleSync)
 		{
 			(int Row, int Column) savedInputCursorPosition = (Console.CursorTop, Console.CursorLeft);
@@ -173,7 +188,7 @@ internal static class Program
 		if (args.Length != 0 && !smoke)
 			throw new ArgumentException("Use no arguments, --smoke, or --self-test.");
 
-		var trace = new Trace(LogOutput);
+		await using var trace = new Trace(LogOutput, indented: _interactiveConsole);
 
 		await using var probe = new Probe(trace);
 		probe.Start();
@@ -184,17 +199,17 @@ internal static class Program
 			return ready && !probe.Failed ? 0 : 1;
 		}
 
-		new Thread(ConsoleInputThread) { IsBackground = true }.Start();
+		new Thread(() => ConsoleInputThread(trace)) { IsBackground = true }.Start();
 
 		return await RunCommands(probe, trace, mainThread);
 	}
 
-	// This interpreter runs in a strictly async context. Do not call synchronous
-	// methods. Use LogOutput to send text to stdout.
+	// The blocking input reader only feeds the channel; this interpreter never
+	// waits synchronously for async jobs or performs console I/O on completion threads.
 	private static async Task<int> RunCommands(Probe probe, Trace trace, int mainThread)
 	{
 		trace.Log("command-loop-started", new { mainThread });
-		LogOutput("""
+		trace.WriteText("""
 			Commands (presence tokens are process-local, not ordinals):
 			list | brief | wait | open TOKEN [PRE_MS [POST_MS]] | jobs | join
 			pc CONNECTION CHANNEL PROGRAM | close CONNECTION
@@ -207,7 +222,10 @@ internal static class Program
 
 		await foreach (string line in _consoleInput.Reader.ReadAllAsync())
 		{
-			LogOutput("> " + line);
+			// Do not execute the next command inline on a prior native completion thread.
+			await Task.Yield();
+			if (_interactiveConsole)
+				trace.WriteText("> " + line);
 			var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 			if (parts.Length == 0)
 				continue;
@@ -222,9 +240,9 @@ internal static class Program
 					case ["quit"]: return 0;
 					case ["list"]: probe.List(); break;
 					case ["brief"]: probe.Brief(); break;
-					case ["wait"]: probe.WaitInventory().GetAwaiter().GetResult(); break;
+					case ["wait"]: await probe.WaitInventory(); break;
 					case ["jobs"]: probe.ListJobs(); break;
-					case ["join"]: probe.Join().GetAwaiter().GetResult(); break;
+					case ["join"]: await probe.Join(); break;
 					case ["open", var token, .. var delays] when delays.Length <= 2:
 						probe.Open(long.Parse(token), delays.Length > 0 ? Number(delays[0], 30000) : 0,
 							delays.Length > 1 ? Number(delays[1], 30000) : 0);
@@ -241,9 +259,9 @@ internal static class Program
 					case ["hold-remove", "out"]: probe.HoldRemove(Direction.Out); break;
 					case ["release-remove", "in"]: probe.ReleaseRemove(Direction.In); break;
 					case ["release-remove", "out"]: probe.ReleaseRemove(Direction.Out); break;
-					case ["stop", "in"]: probe.StopDirection(Direction.In).GetAwaiter().GetResult(); break;
-					case ["stop", "out"]: probe.StopDirection(Direction.Out).GetAwaiter().GetResult(); break;
-					case ["stop"]: probe.Stop().GetAwaiter().GetResult(); break;
+					case ["stop", "in"]: await probe.StopDirection(Direction.In); break;
+					case ["stop", "out"]: await probe.StopDirection(Direction.Out); break;
+					case ["stop"]: await probe.Stop(); break;
 					default: throw new ArgumentException("Unknown command or wrong argument count.");
 				}
 			}

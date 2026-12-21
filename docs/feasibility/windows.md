@@ -251,8 +251,22 @@ supplied exact bytes. None is a proposed library dependency.
   interpreter uses synchronous waits only on the dedicated MTA main thread,
   preserving async probe jobs and callbacks. Added logged thread invariant
   and no-traffic interactive CI regression; focused manual close/reopen
-  and output-close receive requalification pending. Not evidence of a
-  native port-lifetime bug.
+  and output-close receive requalification pending on that version. Not evidence
+  of a native port-lifetime bug.
+  The user superseded the synchronous main-thread interpreter with a dedicated
+  console-input reader, channel-fed async command loop and separate scroll
+  region (branch head `0cc2bc8da8fac7899bdc16c7dff26b766edde136`). Rapid
+  close/reopen requalification **PASS**: connection 1 terminal at receive 216,
+  disposed successfully; connection 2 published 15.706 ms after terminal,
+  jobs pending=0, first receive 8.467 ms after publication at sequence 1,
+  then consecutive receives with approximately 16 ms intervals. No further
+  command required. User reports reducing stimulus to ~5/s for readable
+  output, but the supplied excerpt shows ~63/s; measurements describe the
+  excerpt, not the whole run. Follow-up retains the user's UI/reader isolation,
+  restores asynchronous buffered trace and serialization ordering, real async
+  command waits and redirected/CI-compatible compact JSON. Regression test
+  checks commands do not execute on blocking reader, trace order and stop.
+  Follow-up build/runtime CI pending; output-close receive check remains.
 - T7c direction/context stop under traffic with a pending open remains
   outstanding. T8 absent physical hardware and local stale rejection
   observed, actual native open/send failure paths outstanding.
@@ -272,7 +286,7 @@ Windows desktop for device and timing behavior. See the README for commands.
 | Atomic observed-presence + native open | Not provided by documented API; strict guarantee violated in T6c under synthetic delay | Natural incidence and actual native interval overlap unverified |
 | Output acceptance, error after disconnect | Documented; exact virtual delivery observed in separate receiver; native errors/races unverified | T6/T8 |
 | Raw bytes, callback timing, identical events/order | Exact independent 29-message stimulus observed in order, identical burst preserved | Concurrent native callback ordering remains unverified |
-| Independent loss/close, stale callback behavior and teardown | Local guards implemented; watcher Stopped completion documented; native port quiescence unverified | T7a stress passed; T7b harness fix requalification and T7c stop during receive/open pending |
+| Independent loss/close, stale callback behavior and teardown | Local guards implemented; watcher Stopped completion documented; native port quiescence unverified | T7a stress passed; T7b rapid reopen passed; independent output-close receive check and T7c stop during receive/open pending |
 | Empty inventory vs failure vs null/exception | Empty input inventory observed; native failure paths unverified | T8 |
 | Neutral-TFM and six-RID deployment | Unverified, not in implementation scope | C1/B2/Q1 (arm64 runtime separate) |
 

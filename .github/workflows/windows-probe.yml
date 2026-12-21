@@ -40,7 +40,7 @@ jobs:
       - name: Native unpackaged enumeration and stop (no traffic)
         timeout-minutes: 2
         run: dotnet run --project WindowsProbe.csproj -c Release -r win-x64 --no-build -- --smoke
-      - name: Native interactive command thread regression (no traffic)
+      - name: Native redirected command reader isolation (no traffic)
         timeout-minutes: 2
         run: |
           $commands = @('wait', 'join', 'brief', 'stop in', 'stop', 'brief', 'quit')
@@ -48,18 +48,21 @@ jobs:
           $exit = $LASTEXITCODE
           $lines | Write-Host
           if ($exit -ne 0) { throw "Interactive probe exited with $exit" }
-          $events = @($lines | Where-Object { $_ -match '^\{"seq":' } | ConvertFrom-Json)
+          $events = @($lines | Where-Object { $_ -match '^\{"seq":' } | ForEach-Object { $_ | ConvertFrom-Json })
           $start = @($events | Where-Object kind -eq 'command-loop-started')
+          $reader = @($events | Where-Object kind -eq 'command-reader-started')
           $inputs = @($events | Where-Object kind -eq 'command-input')
-          if ($start.Count -ne 1 -or $inputs.Count -ne $commands.Count) {
+          if ($start.Count -ne 1 -or $reader.Count -ne 1 -or $inputs.Count -ne $commands.Count) {
             throw 'Command trace missing or incomplete'
           }
-          $mainThread = $start[0].data.mainThread
-          if ($start[0].thread -ne $mainThread) { throw 'Interpreter did not start on main thread' }
+          $readerThread = $reader[0].thread
           for ($i = 0; $i -lt $commands.Count; $i++) {
-            if ($inputs[$i].thread -ne $mainThread -or $inputs[$i].data.command -ne ($commands[$i] -split ' ')[0]) {
-              throw "Command $i migrated threads or executed out of order"
+            if ($inputs[$i].thread -eq $readerThread -or $inputs[$i].data.command -ne ($commands[$i] -split ' ')[0]) {
+              throw "Command $i ran on blocking reader thread or executed out of order"
             }
+          }
+          for ($i = 0; $i -lt $events.Count; $i++) {
+            if ($events[$i].seq -ne ($i + 1)) { throw 'Trace sequence missing, duplicated or reordered' }
           }
           $inventory = @($events | Where-Object kind -eq 'inventory-result')
           $stopped = @($events | Where-Object kind -eq 'context-stop-completed')

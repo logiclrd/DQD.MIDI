@@ -31,11 +31,16 @@ and targeting package version from `probes/windows/obj/project.assets.json`
 (`Microsoft.Windows.SDK.NET.Ref`). No supported OS floor is established by
 the experimental TFM.
 
-Output is JSON lines (plus human-readable host header); commands/help are
-separate. In PowerShell, optionally pipe output through
-`Tee-Object -FilePath "$env:TEMP\dqd-midi-p1.log"`. Do not commit the raw trace:
-device IDs may include locally identifying serial numbers; redact consistently
-when reporting while preserving equality/inequality and direction.
+With a directly attached console, the probe presents an independent log scroll
+region with indented JSON and a reserved command entry line. A dedicated
+blocking input reader feeds an asynchronous command interpreter; an independent
+buffered writer produces trace output. With redirected input or output, or in
+`--smoke`, the probe uses ordinary console lines and compact JSON instead
+(no cursor positioning). In PowerShell, optionally pipe output through
+`Tee-Object -FilePath "$env:TEMP\dqd-midi-p1.log"` to capture a machine-readable
+trace. Do not commit the raw trace: device IDs may include locally identifying
+serial numbers; redact consistently when reporting while preserving
+equality/inequality and direction.
 
 `--self-test` checks local policy only; `--smoke` attempts real selector
 activation, both independent watcher starts, initial enumeration and stops; it
