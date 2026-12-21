@@ -1,0 +1,42 @@
+name: Linux production transport
+on:
+  push:
+    paths: ['native/**', 'src/**', 'tests/linux/**', '.github/workflows/linux-production.yml']
+  pull_request:
+    paths: ['native/**', 'src/**', 'tests/linux/**', '.github/workflows/linux-production.yml']
+  workflow_dispatch:
+jobs:
+  linux-production:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install ALSA build requirements
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev cmake g++ binutils
+      - name: Public consumer and independent native suite
+        shell: bash
+        run: |
+          set +e
+          bash tests/linux/run.sh 2>&1 | tee linux-production.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [[ $rc == 77 ]]; then
+            echo "::notice::Production native library loaded; actual ALSA sequencer unavailable. Native I/O NOT EXECUTED."
+            echo "Native I/O unavailable (77); requires real desktop qualification." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ $rc != 0 ]]; then
+            exit "$rc"
+          else
+            echo "Public production virtual suite executed; see individual PASS and UNEXERCISED records." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-production-${{ matrix.os }}
+          path: linux-production.log

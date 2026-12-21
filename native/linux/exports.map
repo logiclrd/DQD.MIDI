@@ -1,0 +1,4 @@
+{
+    global: dqd_midi_get_api;
+    local: *;
+};

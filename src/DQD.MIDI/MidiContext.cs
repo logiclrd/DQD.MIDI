@@ -1,0 +1,314 @@
+using System.Collections.Immutable;
+using System.Diagnostics;
+
+namespace DQD.MIDI;
+
+/// <summary>Independent, pull-based MIDI transport. No user code is called by the transport.</summary>
+public sealed unsafe class MidiContext : IDisposable
+{
+    private readonly object gate = new(), identity = new();
+    private readonly Native.Api api;
+    private readonly Native.ContextHandle handle;
+    private readonly Dictionary<ulong, MidiConnection> connections = new();
+    private bool disposing, disposed;
+    private int waiters;
+    private nint Pointer => handle.DangerousGetHandle();
+    private MidiContext(Native.Api api, nint pointer) { this.api = api; handle = new(pointer, api); }
+    internal nint TestPointer => Pointer;
+
+    public static MidiAvailability TryCreate() => Create(false);
+    internal static MidiAvailability CreateForTest() => Create(true);
+    private static MidiAvailability Create(bool allowTest)
+    {
+        Native.Api api = default;
+        MidiContext? context = null;
+        try
+        {
+            var status = Native.GetApi(1, (uint)sizeof(Native.Api), &api);
+            if (status != Native.Status.Ok || api.Version != 1 || api.Size != sizeof(Native.Api) ||
+                !api.Complete || (api.Flags & ~1u) != 0)
+                throw Native.Failure("ABI negotiation", Native.Status.Incompatible);
+            if ((api.Flags & 1) != 0 && !allowTest)
+                throw new MidiTransportException(MidiFailure.Unavailable, new("initialization", 0, 0, "Test-only backend."));
+            if (api.Frequency() != Stopwatch.Frequency) throw Native.Failure("clock frequency", Native.Status.Incompatible);
+            for (int i = 0; i < 8; i++)
+            {
+                long before = Stopwatch.GetTimestamp(), sample = api.Timestamp(), after = Stopwatch.GetTimestamp();
+                if (sample < before || sample > after) throw Native.Failure("clock domain", Native.Status.Incompatible);
+            }
+            Native.Error error = default;
+            nint pointer = 0;
+            status = api.Create(&pointer, &error);
+            if (status != Native.Status.Ok) throw Native.Failure("initialize", status, error);
+            if (pointer == 0) throw Native.Failure("initialize", Native.Status.Failed);
+            try { context = new(api, pointer); }
+            catch { api.Destroy(pointer); throw; }
+            var initial = context.GetInventory();
+            if (!initial.IsAuthoritative)
+                throw new MidiTransportException(MidiFailure.HistoryLost,
+                    initial.Diagnostic ?? new("initial reconciliation", 0, 0, "Observation history lost."));
+            return new(context, null);
+        }
+        catch (MidiTransportException e) { context?.Dispose(); return new(null, e); }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or PlatformNotSupportedException)
+        {
+            context?.Dispose();
+            return new(null, new(MidiFailure.Unavailable, new("load native backend", 0, e.HResult, e.Message)));
+        }
+        catch { context?.Dispose(); throw; }
+    }
+
+    private void CheckOpen()
+    {
+        if (disposing) throw Native.Failure("context", Native.Status.Closed);
+    }
+
+    public MidiInventory GetInventory()
+    {
+        lock (gate)
+        {
+            CheckOpen();
+            using var lease = handle.Acquire();
+            Native.Endpoint[] entries = new Native.Endpoint[Native.MaxEndpoints];
+            Native.Snapshot snapshot = default; Native.Error error = default;
+            fixed (Native.Endpoint* p = entries)
+            {
+                var status = api.GetSnapshot(Pointer, &snapshot, p, Native.MaxEndpoints, &error);
+                if (status != Native.Status.Ok) throw Native.Failure("snapshot", status, error);
+            }
+            if (snapshot.Count > entries.Length || (snapshot.Valid == 0 && snapshot.Count != 0))
+                throw new InvalidOperationException("Invalid ABI snapshot.");
+            var result = ImmutableArray.CreateBuilder<MidiEndpoint>((int)snapshot.Count);
+            for (int i = 0; i < snapshot.Count; i++) result.Add(Native.Convert(identity, entries[i]));
+            return new(snapshot.Revision, snapshot.Valid != 0, result.MoveToImmutable())
+            {
+                Diagnostic = snapshot.Valid == 0 && error.Domain != 0
+                    ? Native.Diagnostic("observer", error, "Observation history lost.") : null
+            };
+        }
+    }
+
+    public void Refresh()
+    {
+        lock (gate)
+        {
+            CheckOpen(); using var lease = handle.Acquire(); Native.Error error = default;
+            var status = api.Refresh(Pointer, &error);
+            if (status != Native.Status.Ok) throw Native.Failure("refresh", status, error);
+        }
+    }
+
+    public MidiTopologyChange? TryReadChange()
+    {
+        lock (gate)
+        {
+            CheckOpen(); using var lease = handle.Acquire(); Native.Change change = default;
+            var status = api.GetChange(Pointer, &change);
+            if (status == Native.Status.Empty) return null;
+            if (status != Native.Status.Ok) throw Native.Failure("topology read", status);
+            return new(change.Revision, (TopologyChangeKind)change.Kind,
+                change.Kind is 1 or 2 ? Native.Convert(identity, change.Endpoint) : null,
+                change.Reason == 0 ? null : (TerminalReason)change.Reason);
+        }
+    }
+
+    public ulong ActivityVersion
+    {
+        get { lock (gate) { CheckOpen(); using var lease = handle.Acquire(); return api.Activity(Pointer); } }
+    }
+
+    /// <summary>Wait until activity differs from a previously sampled version. May wake spuriously.</summary>
+    public void WaitForActivity(ulong observedVersion, CancellationToken cancellationToken = default)
+    {
+        nint pointer;
+        lock (gate)
+        {
+            CheckOpen();
+            if (waiters == Native.MaxConnections) throw Native.Failure("wait", Native.Status.Capacity);
+            waiters++; pointer = Pointer;
+        }
+        try
+        {
+            // Disposal keeps the context alive until all these native calls and registrations leave.
+            using var registration = cancellationToken.Register(() => Wake(pointer));
+            cancellationToken.ThrowIfCancellationRequested();
+            api.Wait(pointer, observedVersion);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        finally
+        {
+            lock (gate) { waiters--; Monitor.PulseAll(gate); }
+        }
+    }
+    private void Wake(nint pointer) => api.Wake(pointer);
+
+    public MidiConnection OpenInput(MidiEndpoint endpoint, int group = 0, CancellationToken cancellationToken = default) =>
+        Open(endpoint, MidiDirection.Input, group, cancellationToken);
+    public MidiConnection OpenOutput(MidiEndpoint endpoint, int group = 0, CancellationToken cancellationToken = default) =>
+        Open(endpoint, MidiDirection.Output, group, cancellationToken);
+
+    private MidiConnection Open(MidiEndpoint endpoint, MidiDirection direction, int group, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        if (!ReferenceEquals(endpoint.Owner, identity) || endpoint.Direction != direction)
+            throw new ArgumentException("Endpoint is foreign or has the wrong direction.", nameof(endpoint));
+        if ((uint)group > 15) throw new ArgumentOutOfRangeException(nameof(group));
+        if (endpoint.Selections[group] == 0)
+            throw Native.Failure("group selection", Native.Status.Unsupported);
+        ulong generation = 0;
+        bool published = false;
+        try
+        {
+            lock (gate)
+            {
+                CheckOpen(); token.ThrowIfCancellationRequested();
+                using var lease = handle.Acquire();
+                // Reclaim terminal connections without making caller-held terminal results disappear.
+                foreach (var existing in connections.Values.ToArray()) ObserveTerminal(existing);
+                Native.Error error = default;
+                var status = api.BeginOpen(Pointer, endpoint.Presence, endpoint.Selections[group],
+                    (uint)direction, (uint)group, &generation, &error);
+                if (status != Native.Status.Ok) throw Native.Failure("reserve open", status, error);
+            }
+            // Allocate managed ownership before publication. A successful native publish is the
+            // sole publication boundary, even if a loss follows before Open returns.
+            MidiConnection connection = new(this, endpoint, group, generation);
+            while (true)
+            {
+                ulong observed;
+                lock (gate)
+                {
+                    CheckOpen(); token.ThrowIfCancellationRequested();
+                    using var lease = handle.Acquire();
+                    observed = api.Activity(Pointer);
+                    Native.Error error = default;
+                    // Add before native publication (no other managed operation can see the entry).
+                    connections.Add(generation, connection);
+                    var status = api.Publish(Pointer, generation, &error);
+                    if (status == Native.Status.Ok) { published = true; return connection; }
+                    connections.Remove(generation);
+                    if (status != Native.Status.Pending) throw Native.Failure("complete open", status, error);
+                }
+                WaitForActivity(observed, token);
+            }
+        }
+        finally
+        {
+            if (!published && generation != 0)
+                lock (gate) { if (!disposing) { using var lease = handle.Acquire(); api.Cancel(Pointer, generation); api.Release(Pointer, generation); } }
+        }
+    }
+
+    private MidiTerminal? ObserveTerminal(MidiConnection connection)
+    {
+        if (connection.CachedTerminal is not null) return connection.CachedTerminal;
+        using var lease = handle.Acquire();
+        Native.Terminal terminal = default;
+        var status = api.GetTerminal(Pointer, connection.Generation, &terminal);
+        if (status == Native.Status.Ok) StoreTerminal(connection, terminal);
+        else if (status != Native.Status.Empty) throw Native.Failure("terminal", status);
+        return connection.CachedTerminal;
+    }
+    private void StoreTerminal(MidiConnection connection, Native.Terminal terminal)
+    {
+        connection.CachedTerminal = Native.Convert(terminal);
+        connections.Remove(connection.Generation);
+        api.Release(Pointer, connection.Generation);
+    }
+    internal MidiTerminal? GetTerminal(MidiConnection connection)
+    {
+        lock (gate) return connection.CachedTerminal ?? ObserveTerminal(connection);
+    }
+    internal void Close(MidiConnection connection)
+    {
+        lock (gate)
+        {
+            if (connection.CachedTerminal is not null) return;
+            using var lease = handle.Acquire();
+            Native.Terminal terminal = default;
+            api.Close(Pointer, connection.Generation, &terminal);
+            StoreTerminal(connection, terminal);
+        }
+    }
+    internal MidiReception? Read(MidiConnection connection)
+    {
+        lock (gate)
+        {
+            if (connection.Direction != MidiDirection.Input) throw new InvalidOperationException("Not an input.");
+            if (connection.CachedTerminal is not null) return null;
+            using var lease = handle.Acquire();
+            Native.Message record = default;
+            var status = api.Read(Pointer, connection.Generation, &record);
+            if (status == Native.Status.Terminal) { ObserveTerminal(connection); return null; }
+            if (status == Native.Status.Empty) return null;
+            if (status != Native.Status.Ok) throw Native.Failure("read", status);
+            if (record.Generation != connection.Generation || record.Length is not (2 or 3))
+            {
+                Close(connection);
+                throw new InvalidOperationException("Invalid ABI data record.");
+            }
+            MidiMessage message;
+            try { message = MidiMessage.FromBytes(new ReadOnlySpan<byte>(record.Bytes, (int)record.Length)); }
+            catch (ArgumentException) { Close(connection); throw; }
+            return new(connection.Endpoint, connection.Group, record.Generation, record.Sequence, record.Ticks, message);
+        }
+    }
+    internal void Send(MidiConnection connection, MidiMessage message)
+    {
+        if (!message.IsValid) throw new ArgumentException("Invalid message.", nameof(message));
+        lock (gate)
+        {
+            if (connection.Direction != MidiDirection.Output) throw new InvalidOperationException("Not an output.");
+            if (connection.CachedTerminal is not null) throw Native.Failure("send", Native.Status.Terminal);
+            using var lease = handle.Acquire();
+            byte* bytes = stackalloc byte[3];
+            message.CopyTo(new Span<byte>(bytes, 3));
+            Native.Error error = default;
+            var status = api.Send(Pointer, connection.Generation, bytes, (uint)message.Length, &error);
+            if (status != Native.Status.Ok)
+            {
+                ObserveTerminal(connection);
+                throw Native.Failure("send", status, error);
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (gate)
+        {
+            if (disposing)
+            {
+                while (!disposed) Monitor.Wait(gate);
+                return;
+            }
+            disposing = true;
+            api.Shutdown(Pointer);
+            foreach (var connection in connections.Values.ToArray())
+            {
+                Native.Terminal terminal = default;
+                api.Close(Pointer, connection.Generation, &terminal);
+                StoreTerminal(connection, terminal);
+            }
+            while (waiters != 0) Monitor.Wait(gate);
+        }
+        try { handle.Dispose(); }
+        finally { lock (gate) { disposed = true; Monitor.PulseAll(gate); } }
+    }
+}
+
+public sealed class MidiConnection : IDisposable
+{
+    private readonly MidiContext context;
+    internal MidiTerminal? CachedTerminal;
+    internal MidiConnection(MidiContext context, MidiEndpoint endpoint, int group, ulong generation)
+    { this.context = context; Endpoint = endpoint; Group = group; Generation = generation; }
+    public MidiEndpoint Endpoint { get; }
+    public MidiDirection Direction => Endpoint.Direction;
+    public int Group { get; }
+    public ulong Generation { get; }
+    public MidiTerminal? Terminal => context.GetTerminal(this);
+    public MidiReception? TryRead() => context.Read(this);
+    public void Send(MidiMessage message) => context.Send(this, message);
+    public void Dispose() => context.Close(this);
+}
