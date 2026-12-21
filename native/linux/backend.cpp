@@ -6,10 +6,14 @@
 #include <unistd.h>
 #include <thread>
 #include <memory>
+#ifdef DQD_LINUX_FAULT_QUALIFICATION
+#include <atomic>
+#include <chrono>
+#endif
 
 using namespace dm_policy;
 using namespace dm_linux;
-namespace {
+namespace dm_linux_impl {
 constexpr unsigned DataCapacity=1024, ControlCapacity=256, Batch=128, ReconcileBudget=8192;
 constexpr unsigned Source=SND_SEQ_PORT_CAP_READ|SND_SEQ_PORT_CAP_SUBS_READ;
 constexpr unsigned Sink=SND_SEQ_PORT_CAP_WRITE|SND_SEQ_PORT_CAP_SUBS_WRITE;
@@ -107,6 +111,7 @@ struct Request {
 };
 using Inventory=std::array<Physical,DM_MAX_ENDPOINTS>;
 }
+using namespace dm_linux_impl;
 struct dm_context : State<DataCapacity,ControlCapacity> {
     // All ALSA calls are on one exclusive owner; context mutex protects only
     // logical state and bounded commands, never poll / ALSA / join.
@@ -118,8 +123,42 @@ struct dm_context : State<DataCapacity,ControlCapacity> {
     bool reconciling=false, worker_failed=false;
     dm_error cleanup_failure{};
     std::thread worker;
+#ifdef DQD_LINUX_FAULT_QUALIFICATION
+    // Only the separate native qualification executable contains these hooks.
+    int test_hold=0,test_at=0, test_observer_error=0, test_input_error=0;
+    uint64_t test_input_generation=0;
+#endif
 };
 namespace {
+#ifdef DQD_LINUX_FAULT_QUALIFICATION
+std::atomic<int> test_startup_hold{0};
+void hold_startup() noexcept {
+    int expected=1;
+    if(test_startup_hold.compare_exchange_strong(expected,2))
+        while(test_startup_hold.load()==2)std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+void hold_point(dm_context& c,int point) noexcept {
+    std::unique_lock lock(c.mutex);
+    if(c.test_hold!=point)return;
+    c.test_at=point;c.cv.notify_all();
+    c.cv.wait(lock,[&]{return c.test_hold!=point||c.stopped;});
+    c.test_at=0;c.cv.notify_all();
+}
+int read_event(dm_context& c,Handle& h,uint64_t gen,snd_seq_event_t** event) noexcept {
+    {
+        std::lock_guard lock(c.mutex);
+        if(!gen && c.test_observer_error){int rc=c.test_observer_error;c.test_observer_error=0;return rc;}
+        if(gen && c.test_input_generation==gen && c.test_input_error){int rc=c.test_input_error;c.test_input_error=0;return rc;}
+    }
+    return snd_seq_event_input(h.seq,event);
+}
+#else
+inline void hold_startup() noexcept {}
+inline void hold_point(dm_context&,int) noexcept {}
+inline int read_event(dm_context&,Handle& h,uint64_t,snd_seq_event_t** event) noexcept {
+    return snd_seq_event_input(h.seq,event);
+}
+#endif
 void kick(dm_context& c) noexcept {
     uint64_t v=1;ssize_t rc;
     do {rc=write(c.wakefd,&v,sizeof v);} while(rc<0 && errno==EINTR);
@@ -281,7 +320,7 @@ void notice(dm_context& c,const snd_seq_event_t& e) noexcept {
 int drain_observer(dm_context& c,unsigned budget) noexcept {
     if(!c.observer.seq || !valid(c))return 0;
     for(unsigned i=0;i<budget;++i) {
-        snd_seq_event_t* e=nullptr;int rc=snd_seq_event_input(c.observer.seq,&e);
+        snd_seq_event_t* e=nullptr;int rc=read_event(c,c.observer,0,&e);
         if(rc==-EAGAIN)return 0;
         if(rc==-EINTR)continue;
         if(rc<0 || !e){if(rc>=0)rc=-EPROTO;lose(c,rc==-ENOSPC?DM_HISTORY_LOST:DM_BACKEND_FAILURE,error(rc,"announce receive"));return rc;}
@@ -292,8 +331,9 @@ int drain_observer(dm_context& c,unsigned budget) noexcept {
 }
 int drain_route(dm_context& c,NativeRoute& n) noexcept {
     if(!n.handle.seq || !alive(c,n.gen))return 0;
+    bool checked_subscription=false;
     for(unsigned i=0;i<Batch;++i) {
-        snd_seq_event_t* e=nullptr;int rc=snd_seq_event_input(n.handle.seq,&e);
+        snd_seq_event_t* e=nullptr;int rc=read_event(c,n.handle,n.gen,&e);
         if(rc==-EAGAIN)return 0;
         if(rc==-EINTR)continue;
         int64_t ticks=timestamp();
@@ -312,6 +352,11 @@ int drain_route(dm_context& c,NativeRoute& n) noexcept {
         uint8_t b[3]{};int length=decode(*e,b);
         if(length<0){route_loss(c,n.gen,DM_ROUTE_FAILURE,error(-EPROTO,"malformed channel event"));return 0;}
         if(length) {
+            if(!checked_subscription) {
+                checked_subscription=true;
+                int query=n.handle.check(true);
+                if(query<0){route_loss(c,n.gen,absent(query)||query==-ENOTCONN?DM_ROUTE_LOST:DM_ROUTE_FAILURE,error(query,"query input subscription"));return 0;}
+            }
             std::lock_guard lock(c.mutex);
             auto* r=route(c,n.gen);
             if(!r||r->terminal.reason)return 0;
@@ -332,6 +377,7 @@ bool rebuild(dm_context& c,dm_error& e,bool recovery=false) noexcept {
     Inventory out{};
     rc=scan(c.observer,out);
     if(rc<0){e=error(rc,"enumerate ALSA ports");return false;}
+    hold_startup(); // separate test-only variant controls snapshot/notice overlap
     {
         std::lock_guard lock(c.mutex);
         if(c.stopped)return false;
@@ -405,6 +451,7 @@ void open_one(dm_context& c,size_t i) noexcept {
     if(rc>=0 && alive(c,n.gen))
         rc=n.input?n.handle.subscribe(n.remote,n.handle.local):n.handle.subscribe(n.handle.local,n.remote);
     if(rc>=0 && alive(c,n.gen))rc=n.handle.check(n.input);
+    hold_point(c,2);
     // The subscription can finish after remote loss. Apply pending announce
     // notices before announcing completion to the publisher.
     int pending=drain_observer(c,ReconcileBudget);
@@ -425,6 +472,7 @@ void send_one(dm_context& c,size_t i,Request& request) noexcept {
             int pending=drain_observer(c,ReconcileBudget);
             if(pending>0)lose(c,DM_HISTORY_LOST,error(-ENOSPC,"send topology did not quiesce"));
             if(alive(c,n.gen)) {
+                hold_point(c,3);
                 snd_seq_event_t ev{};
                 if(encode(ev,request.bytes,request.length)) {
                     snd_seq_ev_set_source(&ev,n.handle.local.port);snd_seq_ev_set_subs(&ev);snd_seq_ev_set_direct(&ev);
@@ -442,6 +490,7 @@ void worker(dm_context& c) noexcept {
     for(;;) {
         {std::lock_guard lock(c.mutex);if(c.stopped)break;}
         uint64_t wake;ssize_t rc;do{rc=read(c.wakefd,&wake,sizeof wake);}while(rc<0 && errno==EINTR);
+        hold_point(c,1);
         int more=drain_observer(c,Batch);
         reclaim(c);
         if(!valid(c) && c.observer.seq) {
@@ -603,7 +652,12 @@ void DM_CALL release(dm_context* c,uint64_t gen) noexcept {
 }
 extern "C" DM_EXPORT dm_status DM_CALL dqd_midi_get_api(uint32_t version,uint32_t size,dm_api* result) {
     if(version!=DM_VERSION||size!=sizeof(dm_api)||!result)return DM_INCOMPATIBLE;
-    *result={DM_VERSION,sizeof(dm_api),0,0,frequency,timestamp,create,shutdown,destroy,activity,wake,wait,
+#ifdef DQD_LINUX_FAULT_QUALIFICATION
+    constexpr uint32_t flags=1;
+#else
+    constexpr uint32_t flags=0;
+#endif
+    *result={DM_VERSION,sizeof(dm_api),flags,0,frequency,timestamp,create,shutdown,destroy,activity,wake,wait,
         snapshot,refresh,get_change,begin,publish,cancel,send,read,terminal,close_route,release};
     return DM_OK;
 }

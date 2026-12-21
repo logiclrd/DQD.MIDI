@@ -87,3 +87,15 @@ PEER int peer_malformed(Peer* p,int port) {
     return snd_seq_event_output_direct(p->h,&e);
 }
 PEER int peer_version(char* b,int cap){return std::snprintf(b,cap,"%s",snd_asoundlib_version());}
+PEER int peer_invalid_name(Peer* p,int port) {
+    const char name[]={'b','a','d',char(0xff),0};
+    return peer_port(p,port,name,SND_SEQ_PORT_CAP_READ|SND_SEQ_PORT_CAP_SUBS_READ,SND_SEQ_PORT_TYPE_MIDI_GENERIC);
+}
+PEER int peer_exclusive(Peer* p,int source,int sink,int connect) {
+    snd_seq_port_subscribe_t* s;snd_seq_port_subscribe_alloca(&s);
+    unsigned char id=static_cast<unsigned char>(snd_seq_client_id(p->h));
+    snd_seq_addr_t from{id,static_cast<unsigned char>(source)},to{id,static_cast<unsigned char>(sink)};
+    snd_seq_port_subscribe_set_sender(s,&from);snd_seq_port_subscribe_set_dest(s,&to);
+    snd_seq_port_subscribe_set_exclusive(s,1);
+    return connect?snd_seq_subscribe_port(p->h,s):snd_seq_unsubscribe_port(p->h,s);
+}

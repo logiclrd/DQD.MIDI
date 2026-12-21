@@ -19,6 +19,8 @@ internal sealed class Peer : IDisposable
     [DllImport(Lib)] private static extern int peer_send(nint handle,int port,byte[] bytes,int length,int direct);
     [DllImport(Lib)] private static extern int peer_read(nint handle,[Out] byte[] bytes,out int source,out int dest);
     [DllImport(Lib)] private static extern int peer_malformed(nint handle,int port);
+    [DllImport(Lib)] private static extern int peer_invalid_name(nint handle,int port);
+    [DllImport(Lib)] private static extern int peer_exclusive(nint handle,int source,int sink,int connect);
     [DllImport(Lib)] private static extern int peer_version([Out] byte[] bytes,int cap);
     private nint handle;
     internal int Client { get; }
@@ -38,6 +40,8 @@ internal sealed class Peer : IDisposable
     internal int RawSend(int port,byte[] bytes,int direct=-1)=>peer_send(handle,port,bytes,bytes.Length,direct);
     internal void Send(int port,byte[] bytes,int direct=-1)=>Program.Ok(RawSend(port,bytes,direct),"fixture send");
     internal int Malformed(int port)=>peer_malformed(handle,port);
+    internal int InvalidName(int port)=>peer_invalid_name(handle,port);
+    internal int Exclusive(int source,int sink,bool connect)=>peer_exclusive(handle,source,sink,connect?1:0);
     internal (byte[] Bytes,int Source,int Dest)? ReadMessage()
     {
         byte[] b=new byte[3];int rc=peer_read(handle,b,out int source,out int dest);
@@ -146,6 +150,14 @@ internal static class Program
             Check(!source.SamePresenceAs(sink),"directional identity");
             foreach(int i in new[]{2,3,4,5,6})foreach(var dir in Enum.GetValues<MidiDirection>())
                 Check(Find(c,p,i,dir)==null,$"filter {i}/{dir}");
+            int invalidName=p.InvalidName(7);
+            if(invalidName>=0)
+            {
+                var name=Get(c,p,7,MidiDirection.Input).Name;
+                Check(name=="bad\ufffd","invalid UTF-8 replacement");
+                p.Delete(7);
+            }
+            else Console.WriteLine($"UNEXERCISED invalid UTF-8 port: kernel returned {invalidName}");
             Check(source.AddressableGroups==1&&source.SupportedGroups==1&&source.UnsupportedGroups==65534,"group zero only");
             Throws<MidiTransportException>(()=>c.OpenInput(source,1));
             Throws<ArgumentOutOfRangeException>(()=>c.OpenInput(source,16));
@@ -209,6 +221,9 @@ internal static class Program
                 Drain(c);p.Send(0,[0x90,77,1]);p.Delete(0);
                 p.Port(0,"replacement",Peer.Both);
                 Until(()=>Find(c,p,0,MidiDirection.Input) is {} x&&!x.SamePresenceAs(source),"observe port reuse without topology drain");
+                // Refresh settles pending native exit/start notices, but does
+                // not consume any of the managed ordered change stream.
+                c.Refresh();
                 var freshSource=Get(c,p,0,MidiDirection.Input);var freshSink=Get(c,p,0,MidiDirection.Output);
                 Check(!freshSink.SamePresenceAs(sink),"output epoch retired");
                 Check(i.TryRead()==null&&dup.TryRead()==null&&i.Terminal?.Reason==TerminalReason.EndpointLost,"old queued data fenced");
@@ -255,7 +270,27 @@ internal static class Program
                 }
                 else Console.WriteLine($"UNEXERCISED malformed event: kernel rejected {rc}");
             }
-            Report("B1-T6","private capability and source checks; see explicit unexercised paths");
+            p.Port(8,"exclusive fixture source",Peer.Source);
+            p.Port(9,"exclusive fixture sink",Peer.Sink);
+            var exclusiveSink=Get(c,p,9,MidiDirection.Output);
+            int exclusive=p.Exclusive(8,9,true);
+            if(exclusive>=0)
+            {
+                var failure=Throws<MidiTransportException>(()=>c.OpenOutput(exclusiveSink));
+                Check(failure.Diagnostic is { NativeDomain:7, NativeCode:<0 },"actual native exclusive contention diagnostic");
+                Console.WriteLine($"exclusive native error: {failure.Diagnostic}");
+                Ok(p.Exclusive(8,9,false),"remove exclusive fixture subscription");
+            }
+            else Console.WriteLine($"UNEXERCISED exclusive setup: {exclusive}");
+            using(var unaffected=c.OpenInput(stableSource))
+            using(var losing=c.OpenOutput(exclusiveSink))
+            {
+                p.Delete(9);Until(()=>losing.Terminal!=null,"output remote deletion");
+                Throws<MidiTransportException>(()=>losing.Send(new(0xc0,42)));
+                p.Send(1,[0xc0,111]);Check(Receive(unaffected).Message==new MidiMessage(0xc0,111),"input survives output failure");
+            }
+            p.Delete(8);
+            Report("B1-T6","private capability, source checks, output failure isolation; see explicit unexercised paths");
             using(var input=c.OpenInput(source))
             using(var stable=c.OpenInput(stableSource))
             {
@@ -304,6 +339,7 @@ internal static class Program
             Report("B1-T7","actual capture/history ring overflow, no-route diagnostic and recovery; ALSA FIFO ENOSPC not forced");
             Until(()=>SeqFds()==fdBefore+2,"no live route FIFO before lifecycle suite");int routeFds=SeqFds();
             int reused=0,lastLocal=-1;
+            var cycleWatch=Stopwatch.StartNew();
             using(var stable=c.OpenInput(stableSource))
             {
                 for(int j=0;j<100;j++)
@@ -322,13 +358,18 @@ internal static class Program
             }
             Until(()=>p.Route(0,true)<0&&p.Route(0,false)<0&&p.Route(1,true)<0,"native routes reclaimed without topology drain");
             Until(()=>SeqFds()<=routeFds,"native FIFO fds reclaimed");
-            Console.WriteLine($"100 cycles/200 opens, consecutive local address reuse={reused}, seq-fds={SeqFds()}, threads={Threads()}");
+            Console.WriteLine($"100 cycles/200 opens, elapsed={cycleWatch.Elapsed.TotalMilliseconds:F1}ms, consecutive local address reuse={reused}, seq-fds={SeqFds()}, threads={Threads()}");
+            using var proc=Process.GetCurrentProcess();
+            var idleCpuBefore=proc.TotalProcessorTime;
+            var idleWall=Stopwatch.StartNew();
             using(var cancel=new CancellationTokenSource(TimeSpan.FromMilliseconds(200)))
             {
                 Throws<OperationCanceledException>(()=>{while(true)c.WaitForActivity(c.ActivityVersion,cancel.Token);});
             }
+            proc.Refresh();
+            Console.WriteLine($"Idle activity wait: wall={idleWall.Elapsed.TotalMilliseconds:F1}ms, process CPU={(proc.TotalProcessorTime-idleCpuBefore).TotalMilliseconds:F1}ms");
             Report("B1-T8","100 real cycles, stable input, idle cancellation, fd reclamation");
-            Console.WriteLine("UNEXERCISED: controlled native in-flight open/send/cancel barriers, real FIFO overrun, startup mutation, exclusive contention, physical and UMP-provider tests");
+            Console.WriteLine("Additional controlled barriers and FIFO tests run in separate fault variant; physical and actual UMP-provider tests UNEXERCISED.");
         }
         Until(()=>SeqFds()==fdBefore,"all sequencer descriptors released");
         using(var last=Context())Check(last.GetInventory().IsAuthoritative,"context recreation");

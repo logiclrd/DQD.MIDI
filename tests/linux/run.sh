@@ -19,4 +19,15 @@ test "$(nm -D --defined-only "$build/native/libDQD.MIDI.Native.so" | awk '{print
 dotnet build "$root/tests/linux/LinuxConsumer.csproj" -c Release -o "$build/consumer"
 cp "$build/native/libDQD.MIDI.Native.so" "$build/native/libdqd_linux_peer.so" "$build/consumer/"
 # ordinary runtime resolution, no LD_LIBRARY_PATH or resolver required
+set +e
 timeout 240s dotnet "$build/consumer/LinuxConsumer.dll"
+public_rc=$?
+timeout 120s "$build/native/fault_tests"
+fault_rc=$?
+set -e
+if [[ $public_rc == 77 && $fault_rc == 77 ]]; then exit 77; fi
+if [[ $public_rc != 0 ]]; then exit "$public_rc"; fi
+if [[ $fault_rc != 0 ]]; then
+    echo "Test-only fault variant failed/unavailable on a production-available host: $fault_rc"
+    exit 1
+fi

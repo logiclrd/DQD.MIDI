@@ -93,7 +93,9 @@ failures during final destruction cannot retroactively revise cached terminals.
   P2 controlled completed deletion evidence supports established-subscription
   safety, not every native interleaving. Unexpected local/remote subscription
   notices, native receive source/destination mismatch, and known unsubscribe
-  terminate route. NO_EXPORT is not an authentication guarantee.
+  terminate route. Input also queries its intended subscription/count on the
+  first supported channel event of each bounded drain batch. NO_EXPORT is not
+  an authentication guarantee.
 - Logical retirement clears data under guard, first terminal out of ring.
   Worker reclaims terminal native handles independently of managed polling;
   abandoned reservation stays bounded until worker can release. Cleanup
@@ -140,6 +142,15 @@ occasionally sending to discovered private fixture route, and uses libasound's
 MIDI event byte encoder/decoder independently of the production structured
 codec. The consumer uses public DQD.MIDI API only. The process reports
 individual PASS/UNEXERCISED records; unexercised items are not qualified.
+The second process is an explicitly test-only executable (table flags=1),
+compiled from the actual backend with extra barriers after initial snapshot,
+after native subscription, before an already-pinned send, and before worker
+drain. It uses real independent ALSA fixture ports to test startup mutation,
+abandonment/post-open loss, pinned send/close and FIFO floods. If actual
+receive ENOSPC is not seen, a separately labelled injected negative dequeue
+result exercises the actual worker's loss handling. No such hooks or test
+exports in production library. Native overrun counts only if the actual
+read returns ENOSPC, not from sender errors or injected results.
 CI matrix builds system-header production x64/arm64 and loads from neutral
 consumer output without resolver. Existing C1 matrix remains separate.
 No physical input required for B1, physical sanity/Q1 outstanding.
@@ -153,8 +164,14 @@ sole production export checked. Direct ABI loader/create five times gave
 status FAILED, domain ALSA, code -2 and no fd increase. **Not** managed
 consumer or native exchange qualification. Independent codec vs libasound
 byte converter 1792 cases PASS; C1 native regression 14270 assertions PASS.
-Production managed and actual native desktop suite pending. Controlled
-post-open/cancel/close concurrency, actual FIFO overrun, exclusive/extra
-route faults, startup churn, idle/performance/leak measurements and native
-provider eligibility have more qualification outstanding; do not infer
-success from source review or feasibility probe.
+Initial implementation `578d3a7ac81ea2b744c0f446d47bf64b8f377ebe`:
+[Linux CI 50901585388](https://github.com/logiclrd/DQD.MIDI/actions/runs/50901585388)
+success on x64/arm64, system ALSA 1.2.11, .NET 10.0.16, actual ordinary
+managed load and ALSA domain code -2, independent peer -2 (exit 77,
+native I/O NOT executed). [C1 CI 50901585396](https://github.com/logiclrd/DQD.MIDI/actions/runs/50901585396)
+all six jobs success, 2067 managed assertions per RID. C1 local ASan/UBSan
+pass (leak detection disabled); fault variant local compile and native
+unavailability only. Latest follow-up CI and real desktop suites pending.
+Do not infer actual native exchange, real FIFO overrun, physical/device
+provider compatibility, robust concurrency, leak or performance success
+from source review or feasibility probe.

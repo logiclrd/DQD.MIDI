@@ -23,3 +23,9 @@ target_compile_options(codec_tests PRIVATE -Wall -Wextra -Werror)
 enable_testing()
 add_test(NAME independent_codec COMMAND codec_tests)
 set_tests_properties(independent_codec PROPERTIES TIMEOUT 15)
+# Explicitly test-only variant with controlled worker barriers and read-error
+# injection; never distributed as the neutral production shared object.
+add_executable(fault_tests ../../tests/linux/fault_tests.cpp ../../tests/linux/peer.cpp)
+target_include_directories(fault_tests PRIVATE ../include)
+target_link_libraries(fault_tests PRIVATE ALSA::ALSA Threads::Threads)
+target_compile_options(fault_tests PRIVATE -Wall -Wextra -Werror)
