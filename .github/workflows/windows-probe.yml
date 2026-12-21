@@ -1,0 +1,36 @@
+name: P1 Windows probe
+
+on:
+  push:
+    branches: [arc/midi-1-device-transport]
+    paths:
+      - 'probes/windows/**'
+      - '.github/workflows/windows-probe.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe-x64:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Record environment
+        run: |
+          dotnet --info
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber, OSArchitecture
+      - name: Build Windows x64
+        run: dotnet build probes/windows/WindowsProbe.csproj -c Release -r win-x64 --self-contained false
+      - name: State and byte validation (not WinRT)
+        run: dotnet run --project probes/windows/WindowsProbe.csproj -c Release -r win-x64 --no-build -- --self-test
+      - name: Native unpackaged enumeration and stop (no traffic)
+        timeout-minutes: 2
+        run: dotnet run --project probes/windows/WindowsProbe.csproj -c Release -r win-x64 --no-build -- --smoke
