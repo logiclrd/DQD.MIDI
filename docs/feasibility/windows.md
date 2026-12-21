@@ -1,6 +1,6 @@
 # Windows MIDI 1.0 feasibility — P1
 
-**Conditional viability; teardown and final Arc Direction decision pending.** This note separates documented API capabilities,
+**Feasibility investigation complete; conditional viability pending Arc Direction's contract decision.** This note separates documented API capabilities,
 probe-enforced policy, and native observations. The initial implementation
 was prepared on a Linux executor without a .NET SDK or Windows runtime.
 Windows CI smoke and substantial desktop virtual-loopback qualification succeeded; the critical stale-selection race has been reproduced under synthetic delay.
@@ -93,8 +93,8 @@ observing an actual misroute.
   and managed continuation. Artificial delays are marked and only test
   specific local windows. In particular, delayed Removed application can
   leave stale observation temporarily current; a same-ID returned port could
-  pass both checks. Whether OS/native port semantics prevent retargeting is
-  not established. Do not add a timer or another enumeration to pretend
+  pass both checks. T6c establishes a stale-selection misroute to a replacement; whether a
+  previously opened native port retargets is not established. Do not add a timer or another enumeration to pretend
   this gap is closed.
 - Each published port owns a new connection ID. Loss immediately marks a
   terminal under the state lock (the lost native object is retained only
@@ -281,11 +281,31 @@ supplied exact bytes. None is a proposed library dependency.
   Output 4 remained live until context-stop terminal; output watcher stopped,
   native disposal successful, context-stop completed failed=false, jobs pending=0.
   Both old presence tokens and PC on retired connection rejected, quit logged.
-  Intermediate PC acceptance with input watcher stopped was not shown; fold
-  that final directional usability check into T8. No actual native-call
+  Final directional usability check PASS in T8 below. No actual native-call
   cancellation or callback quiescence established; pending open was artificially
-  delayed after native result. T8 absent physical hardware and local stale
-  rejection observed, actual native open/send failure paths outstanding.
+  delayed after native result.
+- T8: completed the available failure-path characterization on a fresh
+  unpackaged desktop process. Reader started separately from command loop;
+  initial counts 2 inputs / 3 outputs. Selected B output token 5, connection 1;
+  stopped only input watcher (seq 37–40), then C0 2A native send accepted
+  (seq 42–43), completing T7c directional usability. Held B's real output
+  Removed notification before applying it to inventory (seq 45–47); no
+  replacement or Added was reported during hold. Existing connection 1's
+  explicit C0 2B send returned normally with current=true and
+  deliveryProven=false (seq 49–50). A fresh open using stale token 5 also
+  returned a non-null port with identical ID and published connection 2
+  (seq 52–56). Native acceptance is not endpoint liveness or delivery proof;
+  no independent delivery measurement and no send on connection 2 in this
+  trial. Neither null open nor native exception/RO_E_CLOSED could be induced
+  by this fixture. On release, the actual removal retired token 5 and
+  terminalized both connections with reason removed (seq 61–64). Brief
+  showed only unrelated C output and synth, no live connections; stale send
+  and open rejected locally without native invocation (seq 70, 72). Quit
+  stopped the remaining watcher, disposed both retained native ports
+  successfully, joined all jobs (pending=0), context-stop failed=false
+  (seq 75–86). Local state/loss/shutdown guards qualified; native open/send
+  error branches remain empirically unexercised, not reported as passing.
+  No physical hardware, native failure or watcher abortion induced.
 
 ## Qualification ledger
 
@@ -300,17 +320,20 @@ Windows desktop for device and timing behavior. See the README for commands.
 | Presence invalidation and byte validation | CI self-test plus observed T3–T5 guards and I/O | T6 stale selection limitation observed |
 | ID stability and reuse across removal/device replacement | Actual full-ID reuse observed (same and different names); no persistent-identity claim | T6 replacement delivery observed; physical fixtures untested |
 | Atomic observed-presence + native open | Not provided by documented API; strict guarantee violated in T6c under synthetic delay | Natural incidence and actual native interval overlap unverified |
-| Output acceptance, error after disconnect | Documented; exact virtual delivery observed in separate receiver; native errors/races unverified | T6/T8 |
+| Output acceptance, error after disconnect | Exact virtual delivery observed in separate receiver; T8 native send/open accepted even after Removed ingress held before state application | Native error/RO_E_CLOSED/null not induced; physical-device behavior unverified |
 | Raw bytes, callback timing, identical events/order | Exact independent 29-message stimulus observed in order, identical burst preserved | Concurrent native callback ordering remains unverified |
-| Independent loss/close, stale callback behavior and teardown | Local guards implemented; watcher Stopped completion documented; native port quiescence unverified | T7a/b passed; T7c shutdown/pending-open passed; half-stopped output PC acceptance outstanding (T8) |
-| Empty inventory vs failure vs null/exception | Empty input inventory observed; native failure paths unverified | T8 |
+| Independent loss/close, stale callback behavior and teardown | Local guards implemented; watcher Stopped completion documented; native port quiescence unverified | T7a/b/c passed; T8 half-stopped output PC accepted, removal terminalized both stale connections |
+| Empty inventory vs failure vs null/exception | Empty input inventory observed; T8 stale local rejections distinguished from successful native operations | Genuine native open/send error and watcher abortion not induced |
 | Neutral-TFM and six-RID deployment | Unverified, not in implementation scope | C1/B2/Q1 (arm64 runtime separate) |
 
 ## Provisional recommendation to Arc Direction
 
 WinRT is a viable candidate **with a documented limitation**, subject to
-remaining T7c directional usability/T8 qualification and Arc Direction's acceptance of the adjusted
-contract. T6c demonstrated that delayed local removal processing can allow
+Arc Direction's acceptance of the adjusted contract. All practicable P1
+manual experiments are complete; genuine native failures were not induced.
+T8 reinforces that neither native send acceptance nor non-null native open
+proves endpoint liveness after a removal. Logically retire observed loss and
+never infer delivery or suppress/reinterpret native errors as success. T6c demonstrated that delayed local removal processing can allow
 an explicit stale selection to open and send to a replacement endpoint using
 the same native ID. A presence token identifies an observed incarnation, not
 an independently verified native incarnation. Once observation is retired,
