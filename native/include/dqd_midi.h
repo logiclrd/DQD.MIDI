@@ -32,6 +32,7 @@ enum { DM_CLOSE=1, DM_ROUTE_LOST, DM_GROUP_LOST, DM_ROUTE_FAILURE,
 enum { DM_UPSERT=1, DM_REMOVE, DM_INVALIDATED, DM_RECOVERED };
 enum { DM_DOMAIN_ABI=1, DM_DOMAIN_ERRNO, DM_DOMAIN_TEST, DM_DOMAIN_HRESULT,
        DM_DOMAIN_OSSTATUS, DM_DOMAIN_WIN32, DM_DOMAIN_ALSA };
+enum { DM_OP_NONE, DM_OP_RECEIVE, DM_OP_SEND, DM_OP_CLOSE, DM_OP_OBSERVER, DM_OP_BACKEND };
 typedef struct {
     int64_t code;
     uint32_t domain, length;
@@ -56,7 +57,7 @@ typedef struct {
     uint8_t bytes[3], reserved;
 } dm_message;
 typedef struct {
-    uint32_t reason, reserved;
+    uint32_t reason, operation;
     dm_error error;
 } dm_terminal;
 typedef struct {

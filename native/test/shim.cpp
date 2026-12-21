@@ -92,10 +92,10 @@ Route* route(dm_context& c,uint64_t gen) noexcept {
     for(auto& r:c.routes) if(r.gen==gen) return &r;
     return nullptr;
 }
-void retire(Route& r,uint32_t reason,int64_t code=0,const char* msg="") noexcept {
+void retire(Route& r,uint32_t reason,int64_t code=0,const char* msg="",uint32_t operation=DM_OP_NONE) noexcept {
     if(r.terminal.reason) return;
     r.terminal.reason=reason; r.data.clear();
-    if(code) diagnostic(&r.terminal.error,code,msg);
+    if(code) {r.terminal.operation=operation;diagnostic(&r.terminal.error,code,msg);}
 }
 void invalidate(dm_context& c,uint32_t reason) noexcept {
     c.valid=false; c.observed={}; c.changes.clear();
@@ -250,7 +250,7 @@ dm_status DM_CALL send(dm_context* c,uint64_t gen,const uint8_t* bytes,uint32_t 
         if(r->terminal.reason || c->stopped)return DM_TERMINAL;
     }
     if(c->fail_send){
-        diagnostic(e,4,"injected send failure");retire(*r,DM_ROUTE_FAILURE,4,"injected send failure");
+        diagnostic(e,4,"injected send failure");retire(*r,DM_ROUTE_FAILURE,4,"injected send failure",DM_OP_SEND);
         signal(*c);return DM_FAILED;
     }
     ++c->sends;c->last_group=r->group;c->last_generation=gen;c->last_length=length;
@@ -272,7 +272,7 @@ dm_status DM_CALL terminal(dm_context* c,uint64_t gen,dm_terminal* value) noexce
 void DM_CALL close(dm_context* c,uint64_t gen,dm_terminal* value) noexcept {
     std::lock_guard lock(c->mutex);
     if(auto* r=route(*c,gen)) {
-        if(c->fail_close && !r->terminal.reason)retire(*r,DM_CLOSE,5,"injected cleanup failure");
+        if(c->fail_close && !r->terminal.reason)retire(*r,DM_CLOSE,5,"injected cleanup failure",DM_OP_CLOSE);
         else retire(*r,DM_CLOSE);
         *value=r->terminal;signal(*c);
     } else *value={DM_CLOSE,0,{}};
@@ -346,7 +346,7 @@ extern "C" DM_EXPORT int DM_CALL dm_test_capture(dm_context* c,uint64_t gen,uint
     auto* r=route(*c,gen);
     if(!r || !r->published || r->terminal.reason || r->direction!=DM_INPUT || r->group!=group)return 0;
     if(length && bytes[0]>=0xf0)return 0; // fixture supplies complete unsupported frames
-    if(!valid_message(bytes,length)){retire(*r,DM_ROUTE_FAILURE,6,"malformed incoming channel frame");signal(*c);return 0;}
+    if(!valid_message(bytes,length)){retire(*r,DM_ROUTE_FAILURE,6,"malformed incoming channel frame",DM_OP_RECEIVE);signal(*c);return 0;}
     dm_message value{gen,++r->sequence,ticks,length,{},0};std::memcpy(value.bytes,bytes,length);
     if(!r->data.push(value)){retire(*r,DM_OVERLOAD);signal(*c);return 0;}
     signal(*c);return 1;

@@ -24,7 +24,7 @@ internal static unsafe class Native
     [StructLayout(LayoutKind.Sequential)]
     internal struct Message { internal ulong Generation, Sequence; internal long Ticks; internal uint Length; internal fixed byte Bytes[3]; internal byte Reserved; }
     [StructLayout(LayoutKind.Sequential)]
-    internal struct Terminal { internal uint Reason, Reserved; internal Error Error; }
+    internal struct Terminal { internal uint Reason, Operation; internal Error Error; }
     [StructLayout(LayoutKind.Sequential)]
     internal struct Snapshot { internal ulong Revision; internal uint Count, Valid; }
     [StructLayout(LayoutKind.Sequential)]
@@ -103,5 +103,9 @@ internal static unsafe class Native
             Decode(e.Detail, e.DetailLength), (ushort)e.Addressable, (ushort)e.Supported, (ushort)e.Unsupported, groups.MoveToImmutable());
     }
     internal static MidiTerminal Convert(Terminal terminal) => new((TerminalReason)terminal.Reason,
-        terminal.Error.Domain == 0 ? null : Diagnostic("terminal", terminal.Error, "Native failure"));
+        terminal.Error.Domain == 0 ? null : Diagnostic(terminal.Operation switch
+        {
+            1 => "receive", 2 => "send", 3 => "close", 4 => "observer", 5 => "backend",
+            _ => "terminal"
+        }, terminal.Error, "Native failure"));
 }

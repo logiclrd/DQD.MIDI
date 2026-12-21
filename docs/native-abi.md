@@ -22,7 +22,7 @@ required, embedded NUL preserved, maximum 512 bytes). Invalid UTF-8 decoded
 with replacement, never identity. If labels need shortening, do so at scalar
 boundary. No null string pointer across ordinary calls. Diagnostic per call,
 caller-initialized zero; status plus domain/code/message retains native error;
-terminal may carry separate diagnostic. Domains 1 ABI, 2 errno, 3 fixture, 4 HRESULT, 5 OSStatus,
+terminal may carry separate diagnostic plus operation (receive/send/close/observer/backend). Domains 1 ABI, 2 errno, 3 fixture, 4 HRESULT, 5 OSStatus,
 6 Win32, 7 ALSA result. No process-global last
 error. No exception may traverse C boundary: native backend catches OS/C++
 failures and translates; shim uses bounded noexcept operations, catches
@@ -63,8 +63,12 @@ allocation exceptions in create.
   separately. Release idempotent on nonexistent generation; normally exactly
   once. No unbounded tombstones. Published terminal persists until release;
   managed caches first. Terminal lookup OK only for published terminal, EMPTY
-  otherwise. Close returns same first cause; teardown faults can contribute
-  diagnostic without rewriting existing transition.
+  otherwise. Close returns same first cause; synchronous teardown faults on an intentional close contribute
+  close diagnostic without rewriting an existing transition. Deferred
+  reclamation must retain no application callback references. A later
+  infrastructure failure which compromises future routes/history must
+  invalidate the context rather than silently proceed; it cannot
+  retroactively change an already delivered terminal.
 - Shared history invalidation atomically clears observations, retires
   connections and records sticky out-of-ring Invalidated. Refresh must
   establish trustworthy observations then Recovered with new tokens.

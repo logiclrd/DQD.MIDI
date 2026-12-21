@@ -74,10 +74,11 @@ internal static class Program
         Check(Fixture.Capture(c,input.Generation,0,123,0x90,1,0));Check(input.TryRead()!.Value.Message.Status==0x90);
         Check(!Fixture.Capture(c,input.Generation,0,123,0x90,1));
         Check(input.Terminal?.Reason==TerminalReason.RouteFailure&&input.TryRead()==null);
+        Check(input.Terminal?.Diagnostic?.Operation=="receive");
         Check(output.Terminal==null);
         Fixture.Flags(c,4);
         Check(Throws<MidiTransportException>(()=>output.Send(new(0xc0,42))).Diagnostic.NativeCode==4);
-        Check(output.Terminal?.Reason==TerminalReason.RouteFailure);Check(Fixture.Sent(c).Count==30);
+        Check(output.Terminal?.Reason==TerminalReason.RouteFailure);Check(output.Terminal?.Diagnostic?.Operation=="send");Check(Fixture.Sent(c).Count==30);
     }
     private static void T3()
     {
@@ -223,7 +224,7 @@ internal static class Program
         Check(output.Terminal?.Reason==TerminalReason.Closed);
         Throws<MidiTransportException>(()=>output.Send(new(0xc0,43)));
         using var cleanup=c.OpenOutput(Get(c,MidiDirection.Output));
-        Fixture.Flags(c,8);cleanup.Dispose();Check(cleanup.Terminal?.Diagnostic?.NativeCode==5);
+        Fixture.Flags(c,8);cleanup.Dispose();Check(cleanup.Terminal?.Diagnostic is { NativeCode:5, Operation:"close" });
         Fixture.Flags(c,0);
         // Data already queued, close and drain contend at the managed gate.
         using var race=c.OpenInput(e);
