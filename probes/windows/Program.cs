@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Channels;
 
 namespace DQD.MIDI.WindowsProbe;
 
@@ -12,6 +13,9 @@ internal static class Program
 	private static extern void RoUninitialize();
 	[DllImport("kernel32.dll")]
 	private static extern int GetCurrentPackageFullName(ref uint length, IntPtr name);
+
+	static Lock _consoleSync = new Lock();
+	static (int Row, int Column) _logCursorPosition = (1, 0);
 
 	[MTAThread]
 	public static int Main(string[] args)
@@ -40,6 +44,7 @@ internal static class Program
 			Console.Error.WriteLine("BLOCKED: probe requires confirmed absence of package identity.");
 			return 2;
 		}
+
 		int hr = RoInitialize(1);
 		Console.WriteLine($"RoInitialize(MTA): 0x{hr:X8}");
 		if (hr < 0)
@@ -50,10 +55,110 @@ internal static class Program
 		}
 		catch (Exception ex)
 		{
-			Console.Error.WriteLine(ex);
+			LogOutput(ex.ToString());
 			return 2;
 		}
 		finally { RoUninitialize(); }
+	}
+
+	static Channel<string> _consoleInput = Channel.CreateUnbounded<string>();
+
+	static void ConsoleInputThread()
+	{
+		while (true)
+		{
+			string? line = ConsoleReadLine();
+
+			if (line == null)
+				break;
+
+			_consoleInput.Writer.TryWrite(line);
+		}
+
+		_consoleInput.Writer.Complete();
+	}
+
+	static readonly string Spaces = new string(' ', 500);
+
+	public static string? ConsoleReadLine()
+	{
+		var buffer = new StringBuilder();
+
+		while (true)
+		{
+			// Read the key without letting the console echo it automatically
+			ConsoleKeyInfo keyInfo = Console.ReadKey(intercept: true);
+
+			if (keyInfo.Key == ConsoleKey.Enter)
+			{
+				lock (_consoleSync)
+				{
+					Console.CursorLeft = 0;
+					Console.Write(Spaces.AsSpan().Slice(0, Console.BufferWidth - 1));
+					Console.CursorLeft = 0;
+				}
+
+				return buffer.ToString();
+			}
+
+			if (keyInfo.Key == ConsoleKey.Backspace)
+			{
+				if (buffer.Length > 0)
+				{
+					buffer.Length--;
+
+					lock (_consoleSync)
+					{
+						// Move cursor back, overwrite with space, move cursor back again
+						if (buffer.Length >= Console.BufferWidth)
+						{
+							Console.CursorLeft = 0;
+							Console.Write(buffer.ToString(buffer.Length - Console.BufferWidth + 1, Console.BufferWidth - 1));
+						}
+						else
+							Console.Write("\b \b");
+					}
+				}
+			}
+			// Handle Ctrl+Z (Windows) or Ctrl+D (Unix) to mimic EOF returning null
+			else if ((keyInfo.Modifiers == ConsoleModifiers.Control && keyInfo.Key == ConsoleKey.Z)
+			      || (keyInfo.Modifiers == ConsoleModifiers.Control && keyInfo.Key == ConsoleKey.D))
+			{
+				return null;
+			}
+			// Ignore non-printable control characters (arrows, F-keys, Escape, etc.)
+			else if (!char.IsControl(keyInfo.KeyChar))
+			{
+				buffer.Append(keyInfo.KeyChar);
+
+				lock (_consoleSync)
+				{
+					if (buffer.Length < Console.BufferWidth)
+						Console.Write(keyInfo.KeyChar);
+					else
+					{
+						Console.CursorLeft = 0;
+						Console.Write(buffer.ToString(buffer.Length - Console.BufferWidth + 1, Console.BufferWidth - 1));
+					}
+				}
+			}
+		}
+	}
+
+	static void LogOutput(string text)
+	{
+		lock (_consoleSync)
+		{
+			(int Row, int Column) savedInputCursorPosition = (Console.CursorTop, Console.CursorLeft);
+
+			Console.SetCursorPosition(_logCursorPosition.Column, _logCursorPosition.Row);
+			Console.Write("\x1B[0;{0}r", Console.BufferHeight - 2);
+			Console.WriteLine(text);
+			Console.Write("\x1B[0r");
+			_logCursorPosition = (Console.CursorTop, Console.CursorLeft);
+
+			Console.SetCursorPosition(savedInputCursorPosition.Column, savedInputCursorPosition.Row);
+		}
 	}
 
 	private static async Task<int> Run(string[] args)
@@ -63,7 +168,8 @@ internal static class Program
 		if (args.Length != 0 && !smoke)
 			throw new ArgumentException("Use no arguments, --smoke, or --self-test.");
 
-		await using var trace = new Trace();
+		var trace = new Trace(LogOutput);
+
 		await using var probe = new Probe(trace);
 		probe.Start();
 		if (smoke)
@@ -73,16 +179,23 @@ internal static class Program
 			return ready && !probe.Failed ? 0 : 1;
 		}
 
-		return RunCommands(probe, trace, mainThread);
+		Console.Clear();
+		Console.SetCursorPosition(0, Console.BufferHeight - 1);
+
+		_logCursorPosition.Row = Console.BufferHeight - 2;
+
+		new Thread(ConsoleInputThread).Start();
+
+		return await RunCommands(probe, trace, mainThread);
 	}
 
 	// This interpreter owns the dedicated MTA main thread. Do not await here:
 	// a continuation can run inline on a WinRT completion thread and block
 	// that thread on the next Console.ReadLine(), starving MIDI callbacks.
-	private static int RunCommands(Probe probe, Trace trace, int mainThread)
+	private static async Task<int> RunCommands(Probe probe, Trace trace, int mainThread)
 	{
 		trace.Log("command-loop-started", new { mainThread });
-		Console.Error.WriteLine("""
+		LogOutput("""
 			Commands (presence tokens are process-local, not ordinals):
 			list | brief | wait | open TOKEN [PRE_MS [POST_MS]] | jobs | join
 			pc CONNECTION CHANNEL PROGRAM | close CONNECTION
@@ -92,12 +205,9 @@ internal static class Program
 			Output PC only targets a deliberately selected safe endpoint.
 			quit or EOF stops and closes all ports; --smoke never opens/sends.
 			""");
-		while (true)
+
+		await foreach (string line in _consoleInput.Reader.ReadAllAsync())
 		{
-			if (Environment.CurrentManagedThreadId != mainThread)
-				throw new InvalidOperationException("Command interpreter left its main thread.");
-			if (Console.ReadLine() is not string line)
-				return 0;
 			var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 			if (parts.Length == 0)
 				continue;
@@ -139,5 +249,7 @@ internal static class Program
 			}
 			catch (Exception ex) { trace.Error("command-error", ex); }
 		}
+
+		return 0;
 	}
 }
