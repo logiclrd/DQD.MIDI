@@ -149,7 +149,8 @@ individual PASS/UNEXERCISED records; unexercised items are not qualified.
 The second process is an explicitly test-only executable (table flags=1),
 compiled from the actual backend with extra barriers after initial snapshot,
 after native subscription, before an already-pinned send, before an input
-subscription query, and before worker drain. It uses real independent ALSA fixture ports to test startup mutation,
+subscription query, and before worker drain. It uses real independent ALSA
+fixture ports to test startup mutation,
 abandonment/post-open loss, pinned send/close and FIFO floods. If actual
 receive ENOSPC is not seen, a separately labelled injected negative dequeue
 result exercises the actual worker's loss handling. No such hooks or test
@@ -174,8 +175,51 @@ success on x64/arm64, system ALSA 1.2.11, .NET 10.0.16, actual ordinary
 managed load and ALSA domain code -2, independent peer -2 (exit 77,
 native I/O NOT executed). [C1 CI 50901585396](https://github.com/logiclrd/DQD.MIDI/actions/runs/50901585396)
 all six jobs success, 2067 managed assertions per RID. C1 local ASan/UBSan
-pass (leak detection disabled); fault variant local compile and native
-unavailability only. Latest follow-up CI and real desktop suites pending.
-Do not infer actual native exchange, real FIFO overrun, physical/device
-provider compatibility, robust concurrency, leak or performance success
-from source review or feasibility probe.
+pass (leak detection disabled); local fault variant compile and native
+unavailability only.
+
+### Production qualification (corrective code head `3f7ca6f561d766b11f0888287500b12f36998afa`)
+
+- [Linux CI 50905346834](https://github.com/logiclrd/DQD.MIDI/actions/runs/50905346834):
+  x64 and arm64 jobs successful, native system-header build, neutral public
+  consumer load and actual unavailable diagnostic (ALSA -2, independent
+  peer -2, exit 77); no native I/O on those runners.
+  [C1 CI 50905346768](https://github.com/logiclrd/DQD.MIDI/actions/runs/50905346768):
+  all six jobs PASS (2067 managed assertions per RID).
+- User desktop: Ubuntu 26.04 LTS x64, Linux 7.0.0-44, ALSA 1.2.15.3,
+  GCC 15.2.0, .NET 10.0.16 consumer, 1 GHz Stopwatch. System-header
+  release build and independent codec pass; sole export and dependencies
+  verified. Ordinary production consumer B1-T1–T8 PASS (2678 assertions),
+  both processes exit 0.
+- Real address replacement: both old input generations returned no data and
+  EndpointLost with ALSA -22 (receive/subscription query); output also
+  EndpointLost. This confirms the cause of the first desktop run's failing
+  compound B1-T5 assertion. The test-only worker variant deterministically
+  reproduced sender deletion during the query (reason 2, domain 7, code -22,
+  receive operation), and verified retirement and the data fence. Other
+  controlled startup mutation, post-subscription cancellation/removal and
+  pinned send/close tests pass. Exclusive native contention errno -16
+  was exercised. No UNEXERCISED route/malformed/invalid-UTF-8 notices
+  were emitted by the desktop suite.
+- Actual separate native FIFO loss, not injected: 200 accepted and 7992
+  rejected input flood sends, actual receive ENOSPC=1; 4096 topology
+  mutations, actual receive ENOSPC=1. Public capture/history ring overflow
+  and explicit recovery passed, including the observer diagnostic without
+  routes.
+- 100 real close/reopen cycles (200 opens) in 233.4 ms, 99 consecutive
+  native local address reuses, unrelated input sustained, old queue fenced,
+  route FDs reclaimed. Sequencer FDs 0 before/after final context recreation;
+  2 with just peer and observer after cycle reclamation. Whole-process
+  threads 10/14 before/after (11 at cycle completion); this includes
+  managed runtime threads and is not an isolated native leak measurement.
+  Idle cancellation 203.2 ms wall, 28.7 ms process CPU; short whole-process
+  sample, not a steady-state native-worker CPU benchmark. Source uses
+  interruptible blocking poll and join. No claim of exhaustive native leak
+  or all-interleaving/concurrency/performance qualification.
+
+Remaining Q1/provider qualification: actual arm64 exchange, optional physical
+input, real UMP/legacy-provider visibility and broader OS/runtime compatibility,
+longer resource/idle/traffic characterization (including native thread/client
+counts and leak instrumentation where available). Neither these nor earlier
+source/probe evidence constitutes qualification of every driver or kernel
+interleaving.
