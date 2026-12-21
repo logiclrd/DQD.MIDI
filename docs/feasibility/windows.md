@@ -148,6 +148,19 @@ No ports were opened, no messages sent, no MIDI hardware or virtual
 loopback traffic was exercised. This is real native headless unpackaged
 activation/enumeration/stop on the runner, not desktop physical I/O proof.
 
+[Run #2](https://github.com/logiclrd/DQD.MIDI/actions/runs/50740720380),
+commit `074853c38a45fc7eaeac45940b6ee170e3181e7f`, job
+`156575035832`: PASS on all steps, now the requested .NET 10 SDK
+10.0.405, Windows SDK projection `Microsoft.Windows.SDK.NET.Ref`
+10.0.19041.57. Same Windows Server 2025 build 26100 and .NET runtime
+10.0.16 x64, unpackaged status 15700, MTA init S_FALSE, Stopwatch
+frequency 10 MHz. Again zero inputs and one output, both initial
+enumerations and both Stopped notifications complete, context stop
+failed=false. This confirms the .NET 10 build and native smoke route;
+there is no test of open, I/O, removal/re-add, or callback/port teardown
+under active traffic. Subsequent evidence-only changes do not alter
+the tested build/code or require a new P1 workflow run.
+
 ## Qualification ledger
 
 Local executor is Linux and has no dotnet command. No WinRT code executed
