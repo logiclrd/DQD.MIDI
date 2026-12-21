@@ -171,7 +171,12 @@ internal static class Program
     private static void T6()
     {
         using var c=New();Fixture.Upsert(c,1,MidiDirection.Input,"in");using var input=c.OpenInput(Get(c,MidiDirection.Input));
-        var tasks=Enumerable.Range(0,4).Select(i=>Task.Run(()=>{for(int j=0;j<10;j++)Check(Fixture.Capture(c,input.Generation,0,123,0x90,(byte)i,(byte)j));})).ToArray();
+        using var barrier=new Barrier(4);
+        var tasks=Enumerable.Range(0,4).Select(i=>Task.Factory.StartNew(()=>
+        {
+            Check(barrier.SignalAndWait(Timeout),"capture barrier");
+            for(int j=0;j<10;j++)Check(Fixture.Capture(c,input.Generation,0,123,0x90,(byte)i,(byte)j));
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray();
         Done(Task.WhenAll(tasks));var next=new int[4];
         for(ulong i=1;i<=40;i++)
         {
@@ -207,7 +212,28 @@ internal static class Program
             Check(input.Terminal?.Reason==TerminalReason.Closed&&Fixture.Slots(c)==0);
         }
         using var output=c.OpenOutput(Get(c,MidiDirection.Output));
-        Fixture.Flags(c,8);output.Dispose();Check(output.Terminal?.Diagnostic?.NativeCode==5);
+        Fixture.Flags(c,64);
+        var sending=Task.Run(()=>output.Send(new(0xc0,42)));
+        Eventually(()=>Fixture.SendWaiting(c));
+        using var closeStarted=new ManualResetEventSlim();
+        var closing=Task.Run(()=>{closeStarted.Set();output.Dispose();});
+        Check(closeStarted.Wait(Timeout));
+        Fixture.Flags(c,0);Done(Task.WhenAll(sending,closing));
+        Check(Fixture.Sent(c).Bytes.SequenceEqual(new byte[]{0xc0,42}));
+        Check(output.Terminal?.Reason==TerminalReason.Closed);
+        Throws<MidiTransportException>(()=>output.Send(new(0xc0,43)));
+        using var cleanup=c.OpenOutput(Get(c,MidiDirection.Output));
+        Fixture.Flags(c,8);cleanup.Dispose();Check(cleanup.Terminal?.Diagnostic?.NativeCode==5);
+        Fixture.Flags(c,0);
+        // Data already queued, close and drain contend at the managed gate.
+        using var race=c.OpenInput(e);
+        Check(Fixture.Capture(c,race.Generation,0,1,0x90,60,1));
+        using var drainBarrier=new Barrier(2);
+        var reading=Task.Run(()=>{Check(drainBarrier.SignalAndWait(Timeout));return race.TryRead();});
+        var closeInput=Task.Run(()=>{Check(drainBarrier.SignalAndWait(Timeout));race.Dispose();});
+        var delivered=Result(reading);Done(closeInput);
+        Check(delivered is null||delivered.Value.Generation==race.Generation);
+        Check(race.TryRead()==null&&race.Terminal?.Reason==TerminalReason.Closed);
         using var stop=new CancellationTokenSource();ulong version=c.ActivityVersion;
         var waiting=Task.Run(()=>c.WaitForActivity(version,stop.Token));Eventually(()=>Fixture.Waiters(c)>0);stop.Cancel();
         Throws<OperationCanceledException>(()=>Done(waiting));
