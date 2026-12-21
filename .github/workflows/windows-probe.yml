@@ -18,6 +18,7 @@ jobs:
     defaults:
       run:
         shell: pwsh
+        working-directory: probes/windows
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -28,9 +29,14 @@ jobs:
           dotnet --info
           Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber, OSArchitecture
       - name: Build Windows x64
-        run: dotnet build probes/windows/WindowsProbe.csproj -c Release -r win-x64 --self-contained false
+        run: dotnet build WindowsProbe.csproj -c Release -r win-x64 --self-contained false
+      - name: Record Windows projection package version
+        run: |
+          $assets = Get-Content obj/project.assets.json -Raw | ConvertFrom-Json
+          $assets.libraries.PSObject.Properties.Name | Where-Object { $_ -like 'Microsoft.Windows.SDK.NET.Ref/*' }
+          $assets.project.frameworks | ConvertTo-Json -Depth 10
       - name: State and byte validation (not WinRT)
-        run: dotnet run --project probes/windows/WindowsProbe.csproj -c Release -r win-x64 --no-build -- --self-test
+        run: dotnet run --project WindowsProbe.csproj -c Release -r win-x64 --no-build -- --self-test
       - name: Native unpackaged enumeration and stop (no traffic)
         timeout-minutes: 2
-        run: dotnet run --project probes/windows/WindowsProbe.csproj -c Release -r win-x64 --no-build -- --smoke
+        run: dotnet run --project WindowsProbe.csproj -c Release -r win-x64 --no-build -- --smoke

@@ -3,8 +3,7 @@
 **Gate unresolved.** This note separates documented API capabilities,
 probe-enforced policy, and native observations. The initial implementation
 was prepared on a Linux executor without a .NET SDK or Windows runtime.
-Windows compilation and smoke execution are delegated to the narrowly scoped
-P1 Windows CI workflow; hardware/race observations need manual qualification.
+The first Windows CI smoke succeeded; hardware/race observations need manual qualification.
 Neither a successful native smoke nor a successful state self-test qualifies
 the complete backend.
 
@@ -18,7 +17,8 @@ the complete backend.
   Managed console, experimental `net10.0-windows10.0.19041.0` target,
   SDK-selected Windows projection. CI uses Windows Server runner
   `windows-2025`, x64 .NET 10 SDK via setup-dotnet, framework-dependent
-  `win-x64`. Record exact versions from logs; no runtime proof here yet.
+  `win-x64`. A probe-local global.json restricts SDK selection to stable .NET 10
+  feature bands; run from the probe directory. See actual CI results below.
 - No package manifest, WinUI, UI dispatcher, third-party provider dependency
   or production interop boundary. Confirm unpackaged with
   GetCurrentPackageFullName (15700); explicit main-thread MTA RoInitialize
@@ -124,26 +124,47 @@ observing an actual misroute.
   callbacks until close. Native unsubscribe/close quiescence remains
   unverified; managed state guard does not prove native callback cessation.
 
+## Actual CI observations
+
+[Run #1](https://github.com/logiclrd/DQD.MIDI/actions/runs/50740465725),
+commit `ab9419cfd187ca7248ef7da3f3a33f8dbab6e515`, job
+`156574213781`: build, local policy self-test, and native smoke all passed.
+Windows Server 2025 Datacenter x64 build 26100; runtime .NET 10.0.16;
+Stopwatch.Frequency 10,000,000; package identity query returned 15700
+(no package identity); RoInitialize(MTA) returned S_FALSE (0x00000001,
+already initialized, success). The first workflow selected the runner's
+11.0.101 SDK despite installing .NET 10; it compiled a .NET 10 target
+and the actual process was running .NET 10.0.16. A follow-up workflow
+uses the probe-local SDK policy and records the targeting package.
+
+Native selectors returned distinct interface classes and included the
+InterfaceEnabled=True filter. Both Start calls returned Started.
+Input EnumerationCompleted had 0 endpoints; output completed with 1
+enabled endpoint (Microsoft GS Wavetable Synth); no assumption of a
+physical output device. The callbacks ran on managed threads other than
+the main thread. Both Stopped events reported Stopped on context stop,
+both stop results true, context-stop-completed failed=false.
+No ports were opened, no messages sent, no MIDI hardware or virtual
+loopback traffic was exercised. This is real native headless unpackaged
+activation/enumeration/stop on the runner, not desktop physical I/O proof.
+
 ## Qualification ledger
 
-At preparation: local executor is Linux and has no dotnet command. No
-WinRT code executed or compiled locally. The workflow builds, runs the
-local-model self-test and attempts unpackaged native smoke on a Windows
-x64 runner; inspect its actual job results by commit. A runner may lack
-hardware or be unsuitable for a normal desktop session; repeat on a user's
-Windows desktop. See the README for exact commands.
+Local executor is Linux and has no dotnet command. No WinRT code executed
+or compiled locally. First CI results are recorded above; repeat on a user's
+Windows desktop for device and timing behavior. See the README for commands.
 
-| Requirement | Classification at preparation | Next evidence |
+| Requirement | Classification | Next evidence |
 | --- | --- | --- |
-| Unpackaged x64 activation and watcher start/stop | Unverified (requires Windows); documented desktop route | T1 CI smoke and actual desktop |
+| Unpackaged x64 activation and watcher start/stop | Observed passing on Windows Server CI; actual desktop pending | T1 desktop |
 | ID-based directional enumeration/open and watcher lifecycle | Documented API | T2 actual topology/duplicate names, T5 |
-| Presence invalidation and byte validation | Implemented local guards, self-test awaiting execution | CI self-test, T3–T5 |
+| Presence invalidation and byte validation | Implemented local guards, CI self-test passed (not native qualification) | T3–T5 |
 | ID stability and reuse across removal/device replacement | Unverified, no persistent-identity claim | T2, T5, T6 physical or controlled virtual fixtures |
 | Atomic observed-presence + native open | Not provided by documented API; strict guarantee unestablished | T6 actual overlap; independent observation; distinguish synthetic delay |
 | Output acceptance, error after disconnect | Documented SendBuffer/RO_E_CLOSED; exact physical delivery and races unverified | T4/T5/T6/T8 independent receiver |
 | Raw bytes, callback timing, identical events/order | Documented RawData, probe records copy and local order; OS behavior unverified | T3 exact external source + burst |
 | Independent loss/close, stale callback behavior and teardown | Local guards implemented; watcher Stopped completion documented; native port quiescence unverified | T5/T7 stress, stop during receive/open |
-| Empty inventory vs failure vs null/exception | Probe distinguishes; actual outcomes unverified | T1/T8, native failure paths |
+| Empty inventory vs failure vs null/exception | Empty input inventory observed; native failure paths unverified | T8 |
 | Neutral-TFM and six-RID deployment | Unverified, not in implementation scope | C1/B2/Q1 (arm64 runtime separate) |
 
 ## Provisional recommendation to Arc Direction

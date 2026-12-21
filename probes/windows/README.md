@@ -15,11 +15,13 @@ restore requires access to the normal NuGet feeds. No Visual Studio, native
 compiler, or Windows App SDK is assumed.
 
 ```powershell
+Push-Location probes/windows # selects the probe-local .NET 10 SDK policy
 dotnet --info
-dotnet build probes/windows/WindowsProbe.csproj -c Release -r win-x64 --self-contained false
-dotnet run --project probes/windows/WindowsProbe.csproj -c Release -r win-x64 --no-build -- --self-test
-dotnet run --project probes/windows/WindowsProbe.csproj -c Release -r win-x64 --no-build -- --smoke
-dotnet run --project probes/windows/WindowsProbe.csproj -c Release -r win-x64 --no-build
+dotnet build WindowsProbe.csproj -c Release -r win-x64 --self-contained false
+dotnet run --project WindowsProbe.csproj -c Release -r win-x64 --no-build -- --self-test
+dotnet run --project WindowsProbe.csproj -c Release -r win-x64 --no-build -- --smoke
+dotnet run --project WindowsProbe.csproj -c Release -r win-x64 --no-build
+Pop-Location
 ```
 
 Use `win-arm64` instead of `win-x64` to build on an arm64 SDK or cross-target;
