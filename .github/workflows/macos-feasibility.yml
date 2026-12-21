@@ -1,0 +1,36 @@
+name: macOS CoreMIDI feasibility
+on:
+  pull_request:
+    paths:
+      - 'probes/macos/**'
+      - '.github/workflows/macos-feasibility.yml'
+  workflow_dispatch:
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, portable self-test and native attempts
+        shell: bash
+        run: |
+          set +e
+          bash probes/macos/run.sh all
+          rc=$?
+          set -e
+          if [[ $rc == 77 ]]; then
+            echo "::warning::CoreMIDI native qualification unavailable or partial; inspect each process result"
+            exit 0
+          fi
+          exit "$rc"
+      - name: Preserve diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coremidi-${{ matrix.runner }}
+          path: probes/macos/bin/*.log
+          if-no-files-found: warn
