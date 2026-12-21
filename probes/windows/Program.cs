@@ -33,6 +33,11 @@ internal static class Program
 			return 2;
 		}
 
+		Console.Clear();
+		Console.SetCursorPosition(0, Console.BufferHeight - 1);
+
+		_logCursorPosition.Row = Console.BufferHeight - 2;
+
 		uint length = 0;
 		int package = GetCurrentPackageFullName(ref length, IntPtr.Zero);
 		Console.WriteLine($"Host: OS={Environment.OSVersion}; runtime={RuntimeInformation.FrameworkDescription}; " +
@@ -41,12 +46,12 @@ internal static class Program
 			$"package status={package} (15700=unpackaged, 122=package identity present)");
 		if (package != 15700)
 		{
-			Console.Error.WriteLine("BLOCKED: probe requires confirmed absence of package identity.");
+			LogOutput("BLOCKED: probe requires confirmed absence of package identity.");
 			return 2;
 		}
 
 		int hr = RoInitialize(1);
-		Console.WriteLine($"RoInitialize(MTA): 0x{hr:X8}");
+		LogOutput($"RoInitialize(MTA): 0x{hr:X8}");
 		if (hr < 0)
 			return 2;
 		try
@@ -154,8 +159,8 @@ internal static class Program
 			Console.SetCursorPosition(_logCursorPosition.Column, _logCursorPosition.Row);
 			Console.Write("\x1B[0;{0}r", Console.BufferHeight - 2);
 			Console.WriteLine(text);
-			Console.Write("\x1B[0r");
 			_logCursorPosition = (Console.CursorTop, Console.CursorLeft);
+			Console.Write("\x1B[r");
 
 			Console.SetCursorPosition(savedInputCursorPosition.Column, savedInputCursorPosition.Row);
 		}
@@ -179,19 +184,13 @@ internal static class Program
 			return ready && !probe.Failed ? 0 : 1;
 		}
 
-		Console.Clear();
-		Console.SetCursorPosition(0, Console.BufferHeight - 1);
-
-		_logCursorPosition.Row = Console.BufferHeight - 2;
-
-		new Thread(ConsoleInputThread).Start();
+		new Thread(ConsoleInputThread) { IsBackground = true }.Start();
 
 		return await RunCommands(probe, trace, mainThread);
 	}
 
-	// This interpreter owns the dedicated MTA main thread. Do not await here:
-	// a continuation can run inline on a WinRT completion thread and block
-	// that thread on the next Console.ReadLine(), starving MIDI callbacks.
+	// This interpreter runs in a strictly async context. Do not call synchronous
+	// methods. Use LogOutput to send text to stdout.
 	private static async Task<int> RunCommands(Probe probe, Trace trace, int mainThread)
 	{
 		trace.Log("command-loop-started", new { mainThread });
@@ -208,6 +207,7 @@ internal static class Program
 
 		await foreach (string line in _consoleInput.Reader.ReadAllAsync())
 		{
+			LogOutput("> " + line);
 			var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 			if (parts.Length == 0)
 				continue;
