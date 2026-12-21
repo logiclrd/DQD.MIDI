@@ -32,9 +32,16 @@ static uint64_t threadID() {
     pthread_threadid_np(nullptr, &id);
     return id;
 }
+// Pump the first-client thread's native run loop in the probe's waits, not
+// a GUI event loop. This is an experiment, not a production scheduling policy.
+static void serviceRunLoop() {
+    const auto rc = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.002, false);
+    if (rc == kCFRunLoopRunFinished || rc == kCFRunLoopRunStopped)
+        std::this_thread::sleep_for(2ms);
+}
 template<class F> static bool waitFor(F predicate, int ms = 3000) {
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
-    do { if (predicate()) return true; std::this_thread::sleep_for(2ms); }
+    do { if (predicate()) return true; serviceRunLoop(); }
     while (std::chrono::steady_clock::now() < until);
     return predicate();
 }
@@ -348,10 +355,13 @@ static void expect(const std::shared_ptr<Capture>& c, unsigned start, const std:
     }
     check(c->records.size() == start + words.size(), "unexpected duplicate/extra receive");
 }
-static void pause() { std::this_thread::sleep_for(100ms); }
+static void settleDelay() { (void)waitFor([]{ return false; }, 100); }
 static void settled(Observer& o, unsigned start, uint32_t kind, uint32_t ref, unsigned property = 0) {
-    check(waitFor([&]{ return o.seen(start, kind, ref, property); }), "expected topology notification (headless)");
+    const bool seen = waitFor([&]{ return o.seen(start, kind, ref, property); });
     o.dump();
+    if (!seen) std::printf("NOTICE missing kind=%u ref=%u property=%u published=%u reserved=%u with run-loop pump\n",
+        kind, ref, property, o.trace->size(), o.trace->reserved.load());
+    check(seen, "expected topology notification (headless with run-loop pump)");
 }
 static bool safeOld(Key old, Key replacement) {
     // Only test refs now absent or confirmed to be our own replacement in
@@ -381,7 +391,18 @@ static int suite(bool smoke) {
     auto mark = o.trace->size();
     a.create(peer.ref, true); b.create(peer.ref, true);
     sink.create(peer.ref, false); alternative.create(peer.ref, false);
+    // Repeat the no-pump control on the same process before servicing the
+    // run loop: a delayed real notice after pumping is more discriminating
+    // than simply extending the original timeout.
+    std::this_thread::sleep_for(300ms);
+    o.dump();
+    unsigned added = 0;
+    for (auto* e : {&a, &b, &sink, &alternative})
+        if (o.seen(mark, kMIDIMsgObjectAdded, e->ref)) ++added;
+    std::printf("NOTICE_CONTROL beforePump added=%u/4 elapsedMs=300 thread=%llu\n",
+        added, (unsigned long long)threadID());
     for (auto* e : {&a, &b, &sink, &alternative}) settled(o, mark, kMIDIMsgObjectAdded, e->ref);
+    std::puts("NOTICE_CONTROL afterPump added=4/4");
     check(a.ref != b.ref && sink.ref != alternative.ref, "duplicate names separate refs");
     auto source = o.select({a.ref,true}); auto other = o.select({b.ref,true});
     auto dest = o.select({sink.ref,false}); auto otherDest = o.select({alternative.ref,false});
@@ -403,7 +424,7 @@ static int suite(bool smoke) {
     check(o.current(source) && o.current(other) && o.current(dest), "rename unrelated token stability");
     const auto collisionUID = integer(b.ref,kMIDIPropertyUniqueID);
     if (!collisionUID.rc) setUID(a, collisionUID);
-    pause(); o.dump();
+    settleDelay(); o.dump();
     check(o.current(source) && o.current(other), "UID change does not automatically replace endpoint");
     std::puts("P3-T2 controlled topology PASS");
 
@@ -443,7 +464,7 @@ static int suite(bool smoke) {
     // system events or group numbers through a protocol conversion).
     const auto before = input.capture->records.size();
     ok("group/system characterization",emit(a.ref,{cv(0x90,62,1,3),0x10f80000,cv(0x90,63,2)}));
-    pause();
+    settleDelay();
     for (auto i=before;i<input.capture->records.size();++i) {
         const auto& r=input.capture->records.at(i);
         std::printf("GROUP_SYSTEM word=%08x group=%u supported=%d\n",r.message.word,r.message.group,r.message.supported);
@@ -467,7 +488,7 @@ static int suite(bool smoke) {
         packet=MIDIPacketListAdd(list,sizeof(storage),packet,0,sizeof(bytes),bytes);
         check(packet,"legacy packet construction");
         auto rc=result("MIDIReceived(legacy)",MIDIReceived(legacy,list));
-        pause();
+        settleDelay();
         for (unsigned i=0;i<legacyInput.capture->records.size();++i)
             std::printf("LEGACY_CONVERSION rc=%d word=%08x\n",rc,legacyInput.capture->records.at(i).message.word);
         legacyInput.close(); cleanup("MIDIEndpointDispose(legacy)",MIDIEndpointDispose(legacy));
@@ -476,7 +497,7 @@ static int suite(bool smoke) {
 
     Output out, out2; out.create(observer.ref); out2.create(observer.ref);
     check(locallySend(o,dest,out,0,0) && locallySend(o,dest,out,15,127),"PC output");
-    expect(sink.capture,0,{cv(0xc0,0),cv(0xcf,127)}); pause();
+    expect(sink.capture,0,{cv(0xc0,0),cv(0xcf,127)}); settleDelay();
     check(alternative.capture->records.size()==0,"same-name other sink not addressed");
     check(!locallySend(o,dest,out,-1,0) && !locallySend(o,dest,out,16,0) &&
           !locallySend(o,dest,out,0,128) && !locallySend(o,source,out,0,1),"negative PC validation");
@@ -502,12 +523,12 @@ static int suite(bool smoke) {
     // fresh logical output has its own port but no native destination binding.
     if (safeOld(oldDest,{replacementDest.ref,false})) {
         auto rc=send(out.port,oldDest.ref,cv(0xc0,42));
-        pause();
+        settleDelay();
         auto count=replacementDest.capture->records.size();
         std::printf("STALE_EXISTING output rc=%d replacementReceipts=%u\n",rc,count);
         Output stale; stale.create(observer.ref);
         if (safeOld(oldDest,{replacementDest.ref,false})) {
-            rc=send(stale.port,oldDest.ref,cv(0xc0,43)); pause();
+            rc=send(stale.port,oldDest.ref,cv(0xc0,43)); settleDelay();
             std::printf("STALE_NEW output rc=%d replacementReceiptsDelta=%u\n",rc,replacementDest.capture->records.size()-count);
         }
         stale.close();
@@ -516,7 +537,7 @@ static int suite(bool smoke) {
     if (safeOld(oldSource,{replacement.ref,true}))
         std::printf("STALE_NEW input connection rc=%d\n",staleInput.open(observer.ref,oldSource.ref));
     ok("replacement virtual source stimulus",emit(replacement.ref,{cv(0x90,72,99)}));
-    pause();
+    settleDelay();
     std::printf("STALE input existingDelta=%u secondDelta=%u newReceipts=%u\n",
         input.capture->records.size()-oldInputCount,second.capture->records.size()-oldSecondCount,staleInput.capture->records.size());
     for (const auto& capture : {replacementDest.capture, input.capture, second.capture, staleInput.capture}) {
@@ -531,7 +552,7 @@ static int suite(bool smoke) {
     check(!locallySend(o,dest,out,0,44),"known stale output no native call");
     input.close(true); second.close(true); staleInput.close(true); out.close();
     check(input.capture->terminals==1 && second.capture->terminals==1,"one terminal per old input");
-    pause();
+    settleDelay();
     auto freshSource=o.select({replacement.ref,true}); auto freshDest=o.select({replacementDest.ref,false});
     check(freshSource.token!=source.token && freshDest.token!=dest.token,"fresh tokens");
     Input fresh; ok("fresh selected source",fresh.open(observer.ref,replacement.ref));
@@ -566,7 +587,7 @@ static int suite(bool smoke) {
         churn.close();
     }
     std::printf("CHURN creations=100 distinct=%zu repeated=%u originalRefReuse=%u\n",refs.size(),repeated,originalReuse);
-    pause(); o.dump();
+    settleDelay(); o.dump();
     std::puts("P3-T5 controlled guards PASS; raw stale routing/ref reuse is characterization, see logs");
 
     // Offline property-only experiment, never mutate unrelated endpoints.
@@ -574,23 +595,23 @@ static int suite(bool smoke) {
     auto prop=result("set fixture offline",MIDIObjectSetIntegerProperty(replacement.ref,kMIDIPropertyOffline,1));
     if (!prop) {
         info({replacement.ref,true});
-        pause();
+        settleDelay();
         auto start=fresh.capture->records.size();
-        auto rc=emit(replacement.ref,{cv(0x90,75,1)}); pause();
+        auto rc=emit(replacement.ref,{cv(0x90,75,1)}); settleDelay();
         std::printf("OFFLINE property-only native emit rc=%d delta=%u listed=%d\n",rc,fresh.capture->records.size()-start,listed({replacement.ref,true}));
         check(!o.current(freshSource),"offline local retire");
         ok("set fixture online",MIDIObjectSetIntegerProperty(replacement.ref,kMIDIPropertyOffline,0));
-        pause(); o.dump(); info({replacement.ref,true});
+        settleDelay(); o.dump(); info({replacement.ref,true});
         std::printf("OFFLINE notice=%d\n",o.seen(offlineMark,kMIDIMsgPropertyChanged,replacement.ref,Offline));
         start=fresh.capture->records.size();
-        rc=emit(replacement.ref,{cv(0x90,76,1)}); pause();
+        rc=emit(replacement.ref,{cv(0x90,76,1)}); settleDelay();
         std::printf("ONLINE native emit rc=%d oldCaptureDelta=%u\n",rc,fresh.capture->records.size()-start);
         check(!o.current(freshSource),"no automatic revival");
         // rapid transitions: later read cannot establish historical values
         mark=o.trace->size();
         ok("rapid offline",MIDIObjectSetIntegerProperty(replacement.ref,kMIDIPropertyOffline,1));
         ok("rapid online",MIDIObjectSetIntegerProperty(replacement.ref,kMIDIPropertyOffline,0));
-        pause(); o.dump();
+        settleDelay(); o.dump();
         std::printf("RAPID offlineNotice=%d current=%d\n",o.seen(mark,kMIDIMsgPropertyChanged,replacement.ref,Offline),integer(replacement.ref,kMIDIPropertyOffline).value);
     } else std::puts("OFFLINE setter unsupported; actual driver/parent loss unqualified");
     // Synthetic policy input and bounded loss, no claim of native overflow.
@@ -652,6 +673,36 @@ static int suite(bool smoke) {
     return 0;
 }
 
+// Fresh process mode: the first CoreMIDI client is created on a private
+// worker; the process main thread never services its own run loop. Verify
+// actual add and remove notices, not just successful inventory polling.
+static int workerNotifications() {
+    std::printf("NOTICE_WORKER first-client thread=%llu; main thread waiting in join\n",
+        (unsigned long long)threadID());
+    Observer o; Client observer, peer;
+    if (observer.create(o.trace)) return 77;
+    if (peer.create()) return 77;
+    Endpoint e;
+    const auto start = o.trace->size();
+    e.create(peer.ref, true, CFSTR("DQD P3 worker notice"));
+    const auto ref = e.ref;
+    std::this_thread::sleep_for(300ms);
+    const bool before = o.seen(start, kMIDIMsgObjectAdded, ref);
+    o.dump();
+    std::printf("NOTICE_WORKER beforePump added=%d elapsedMs=300\n", before);
+    const bool added = waitFor([&]{ return o.seen(start, kMIDIMsgObjectAdded, ref); });
+    o.dump();
+    const auto removal = o.trace->size();
+    e.close();
+    const bool removed = waitFor([&]{ return o.seen(removal, kMIDIMsgObjectRemoved, ref); });
+    o.dump();
+    peer.close(); observer.close();
+    o.dump();
+    std::printf("NOTICE_WORKER afterPump added=%d removed=%d cleanupFailures=%d\n",
+        added, removed, cleanupFailures);
+    return added && removed && !cleanupFailures ? 0 : 1;
+}
+
 static int lifecycle(const char* mode) {
     const bool anchorMode=std::strcmp(mode,"anchor")==0, otherMode=std::strcmp(mode,"other")==0;
     Client retained;
@@ -685,12 +736,19 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout,nullptr,_IOLBF,0);
     mach_timebase_info_data_t tb{};
     check(mach_timebase_info(&tb)==KERN_SUCCESS,"mach_timebase_info");
-    std::printf("HOST mainThread=%llu clock=mach_absolute_time numer=%u denom=%u no-run-loop-pump\n",
-        (unsigned long long)threadID(),tb.numer,tb.denom);
-    if (argc!=2) { std::puts("usage: probe smoke|suite|solo|other|anchor"); return 64; }
+    if (argc!=2) { std::puts("usage: probe smoke|suite|notify-worker|solo|other|anchor"); return 64; }
+    const bool worker = !std::strcmp(argv[1],"notify-worker");
+    const bool pumped = worker || !std::strcmp(argv[1],"suite");
+    std::printf("HOST mainThread=%llu clock=mach_absolute_time numer=%u denom=%u pump=%s\n",
+        (unsigned long long)threadID(),tb.numer,tb.denom,
+        worker ? "worker" : pumped ? "main" : "none");
     int rc=64;
     if (!std::strcmp(argv[1],"smoke")) rc=suite(true);
     else if (!std::strcmp(argv[1],"suite")) rc=suite(false);
+    else if (worker) {
+        std::thread t([&]{ rc = workerNotifications(); });
+        t.join();
+    }
     else if (!std::strcmp(argv[1],"solo") || !std::strcmp(argv[1],"other") || !std::strcmp(argv[1],"anchor")) rc=lifecycle(argv[1]);
     std::printf("RUN mode=%s status=%d\n",argv[1],rc);
     return rc;

@@ -4,10 +4,10 @@ import subprocess
 import sys
 
 modes = {
-    "all": ["solo", "other", "anchor", "smoke", "suite"],
+    "all": ["solo", "other", "anchor", "smoke", "notify-worker", "suite"],
     "lifecycle": ["solo", "other", "anchor"],
     "smoke": ["smoke"],
-    "suite": ["suite"],
+    "suite": ["notify-worker", "suite"],
 }
 if len(sys.argv) != 2 or sys.argv[1] not in modes:
     sys.exit("expected all, lifecycle, smoke, or suite")

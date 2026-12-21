@@ -1,6 +1,6 @@
 # macOS CoreMIDI feasibility — P3
 
-**Native qualification pending.** This is a test-only probe, not a production
+**Native qualification partial; notification follow-up pending.** This is a test-only probe, not a production
 backend or final selection of API/ABI/deployment floor. Actual observed base
 `ebe2a420b88dd4bf446d6110bd8738a6e8e4e923`, branch
 `arc/midi-1-device-transport`, draft PR #2. No P1/P2 source/workflow changes.
@@ -153,3 +153,59 @@ Do not finalize group semantics, macOS minimum, client manager, native
 time mapping or claims of stronger native-ref safety before evidence and
 Arc Direction review. Native build and real virtual tests are outstanding;
 see [README](../../probes/macos/README.md) for one repeatable desktop command.
+
+
+## First desktop qualification and corrective probe
+
+Initial source `97180d5f3a1d1780df9023d3d31e5a9136b2f9a3`.
+User-supplied host and six runtime logs: macOS 15.7.2 (24G325), Darwin
+24.6.0, Intel x86_64 executable, Xcode 26.1.1 (17B100), macOS SDK 26.1,
+Apple Clang 17.0.0 (clang-1700.4.4.1), experimental deployment target 11.
+SDK declarations confirm block client creation from macOS 10.11 and chosen
+modern protocol/event-list APIs from macOS 11. Actual desktop native build
+and parser selftest passed. Host timebase numer=1/denom=1, labelled
+mach_absolute_time; no managed Stopwatch comparison.
+
+- T1 partial: client init, empty source/destination inventory and dispose
+  each succeeded, no GUI/run loop pump. Suite created observer and peer
+  and all four virtual endpoints with rc=0. Distinct refs 47902752–47902755
+  and distinct UIDs; shared Unicode display name correctly returned.
+  UID/name queries succeeded; offline/private returned -10835 (unknown
+  property), entity -10842 (no entity), as expected for these owned
+  virtual endpoints; absent parent is not a generic liveness proof.
+- T2 blocked at first object-added notice: no expected notification within
+  three seconds with no CFRunLoop pumping. No later suite sections
+  executed; T3 native conversion, T4–T7 and optional T9 remain unqualified.
+  A native client/enumeration pass is not a notification or I/O pass.
+- T8: **20/20 cycles each** in solo, other, anchor isolated subprocesses
+  (60 total), all completed with zero cleanup failures and status 0.
+  Solo had no deliberately retained client in that process, but other
+  processes may have clients. Other retained a separate ordinary client
+  and output port, then disposed them. Anchor retained one client with
+  no ports or callback until exit. No recreation failure observed;
+  Apple's conditional last-client caveat is not disproved.
+- Initial [CI 50868806985](https://github.com/logiclrd/DQD.MIDI/actions/runs/50868806985):
+  Intel macOS 15.8.3 SDK 15.5 build failed due to probe helper `pause()`
+  conflicting with declared POSIX `pause` (unistd.h); arm64 cancelled.
+  This compiler failure was absent on user SDK 26.1. Renamed helper
+  `settleDelay` in corrective probe; local portable selftest and script
+  syntax checks pass, native compile not possible in executor.
+
+Corrective experiment: `MIDINotifyBlock` documentation allows arbitrary
+callback threads; it does not guarantee delivery without a live run loop.
+The same-process fixture now reports its actual add notices after an
+explicit no-pump observation window, then services the first-client
+thread's CFRunLoop via bounded default-mode calls during waits. Missing
+notices remain assertion failures, and observed (possibly unrelated)
+notices are dumped before failure. A separate fresh-process
+`notify-worker` trial creates the first client on a private thread with
+main thread joining, creates/deletes a fixture source and checks for
+actual add/remove notices with callback thread IDs. This discriminates
+a private native pump from main-thread/application GUI dependence. If
+neither trial receives the expected notices, a cross-process peer test
+is the next diagnostic; no polling-only substitution. No production
+scheduling or manager selected, no notification or ref-incarnation
+guarantee yet. A consuming process that initialized CoreMIDI previously
+on a different thread is not covered by this first-client worker trial.
+See the README for a focused desktop rerun; existing T8 evidence need
+not be repeated manually.
