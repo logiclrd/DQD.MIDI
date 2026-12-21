@@ -226,8 +226,13 @@ internal static class Program
                 c.Refresh();
                 var freshSource=Get(c,p,0,MidiDirection.Input);var freshSink=Get(c,p,0,MidiDirection.Output);
                 Check(!freshSink.SamePresenceAs(sink),"output epoch retired");
-                Check(i.TryRead()==null&&dup.TryRead()==null&&i.Terminal?.Reason==TerminalReason.EndpointLost,"old queued data fenced");
-                Check(o.Terminal!=null,"output retired");
+                var oldData=i.TryRead();var duplicateData=dup.TryRead();
+                var inputTerminal=i.Terminal;var duplicateTerminal=dup.Terminal;var outputTerminal=o.Terminal;
+                Console.WriteLine($"B1-T5 retirement: input={inputTerminal}; duplicate={duplicateTerminal}; output={outputTerminal}; old data={oldData}; duplicate data={duplicateData}");
+                Check(oldData==null&&duplicateData==null,"old queued data fenced");
+                Check(inputTerminal?.Reason==TerminalReason.EndpointLost,$"old input terminal: {inputTerminal}");
+                Check(duplicateTerminal?.Reason==TerminalReason.EndpointLost,$"duplicate old input terminal: {duplicateTerminal}");
+                Check(outputTerminal?.Reason==TerminalReason.EndpointLost,$"old output terminal: {outputTerminal}");
                 Throws<MidiTransportException>(()=>o.Send(new(0xc0,42)));
                 Throws<MidiTransportException>(()=>c.OpenInput(source));
                 Throws<MidiTransportException>(()=>c.OpenOutput(sink));

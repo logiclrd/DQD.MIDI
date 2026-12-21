@@ -99,6 +99,30 @@ int main() {
     auto fresh=endpoint(a,c,client,0,DM_INPUT);CHECK(fresh.presence!=input.presence);
     input=fresh;output=endpoint(a,c,client,0,DM_OUTPUT);
     std::puts("FAULT VARIANT B1-T5: real open completion / cancellation and removal barriers PASS");
+    // Real sender deletion between dequeue and exact subscription query,
+    // before the worker can observe the queued topology exit/unsubscribe.
+    // A missing sender may yield EINVAL (not just ENOENT/ENXIO).
+    auto losing=open_route(a,c,input);barrier(c,4);
+    uint8_t lossNote[]={0x90,77,1};
+    CHECK(peer_send(p,0,lossNote,3,-1)>=0);
+    await_barrier(c,4);
+    CHECK(peer_delete(p,0)>=0);
+    resume(c);
+    dm_terminal lost{};
+    until([&]{return a.terminal(c,losing,&lost)==DM_OK;});
+    std::printf("FAULT VARIANT B1-T5: deletion during input subscription query: reason=%u domain=%u code=%lld operation=%u\n",
+        lost.reason,lost.error.domain,(long long)lost.error.code,lost.operation);
+    std::fflush(stdout);
+    CHECK(lost.reason==DM_ROUTE_LOST&&lost.error.domain==DM_DOMAIN_ALSA&&
+        (lost.error.code==-EINVAL||lost.error.code==-ENOENT||lost.error.code==-ENXIO||lost.error.code==-ENOTCONN)&&
+        lost.operation==DM_OP_RECEIVE);
+    dm_message fenced{};CHECK(a.read(c,losing,&fenced)==DM_TERMINAL);
+    close_route(a,c,losing);
+    CHECK(peer_port(p,0,"after query loss",Source|Sink,SND_SEQ_PORT_TYPE_MIDI_GENERIC)==0);
+    CHECK(a.refresh(c,&e)==DM_OK);
+    CHECK(endpoint(a,c,client,0,DM_INPUT).presence!=input.presence);
+    input=endpoint(a,c,client,0,DM_INPUT);output=endpoint(a,c,client,0,DM_OUTPUT);
+    std::puts("FAULT VARIANT B1-T5: actual sender disappearance during subscription query PASS");
     // Real pinned send overlaps close, not close-then-fresh-send. Worker
     // resumes an already-started operation on exact old fixture route.
     auto out=open_route(a,c,output);barrier(c,3);

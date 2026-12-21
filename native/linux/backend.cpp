@@ -26,6 +26,11 @@ bool same(snd_seq_addr_t a,snd_seq_addr_t b) noexcept {return a.client==b.client
 uint64_t key(snd_seq_addr_t a) noexcept {return 1u+(unsigned(a.client)<<8)+a.port;}
 snd_seq_addr_t address(uint64_t k) noexcept {--k;return {uint8_t(k>>8),uint8_t(k)};}
 bool absent(int rc) noexcept {return rc==-ENOENT || rc==-ENXIO;}
+// GET_SUBSCRIPTION returns EINVAL when the addressed sender client or port
+// no longer exists, and ENOENT when an existing sender has no such
+// subscription. These exact queries use known-valid arguments, so classify
+// either result as a lost route, preserving the actual native diagnostic.
+bool subscription_lost(int rc) noexcept {return absent(rc)||rc==-EINVAL||rc==-ENOTCONN;}
 void copy_text(uint8_t* dst,uint32_t& length,const char* src) noexcept {
     length=src?uint32_t(strnlen(src,DM_TEXT)):0;
     if(length)std::memcpy(dst,src,length);
@@ -354,8 +359,9 @@ int drain_route(dm_context& c,NativeRoute& n) noexcept {
         if(length) {
             if(!checked_subscription) {
                 checked_subscription=true;
+                hold_point(c,4); // test-only: source can disappear before the subscription query
                 int query=n.handle.check(true);
-                if(query<0){route_loss(c,n.gen,absent(query)||query==-ENOTCONN?DM_ROUTE_LOST:DM_ROUTE_FAILURE,error(query,"query input subscription"));return 0;}
+                if(query<0){route_loss(c,n.gen,subscription_lost(query)?DM_ROUTE_LOST:DM_ROUTE_FAILURE,error(query,"query input subscription"));return 0;}
             }
             std::lock_guard lock(c.mutex);
             auto* r=route(c,n.gen);
@@ -464,7 +470,7 @@ void send_one(dm_context& c,size_t i,Request& request) noexcept {
     auto& n=c.native[i];dm_status status=DM_TERMINAL;dm_error e{};
     if(n.gen==request.generation && alive(c,n.gen)) {
         int rc=n.handle.check(false);
-        if(rc<0){e=error(rc,"query output subscription");route_loss(c,n.gen,absent(rc)||rc==-ENOTCONN?DM_ROUTE_LOST:DM_ROUTE_FAILURE,e,DM_OP_SEND);status=DM_FAILED;}
+        if(rc<0){e=error(rc,"query output subscription");route_loss(c,n.gen,subscription_lost(rc)?DM_ROUTE_LOST:DM_ROUTE_FAILURE,e,DM_OP_SEND);status=DM_FAILED;}
         else {
             // Drain notices potentially queued during the query. The final
             // generation guard pins the exact worker-owned handle; retirement

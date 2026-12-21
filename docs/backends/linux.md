@@ -94,7 +94,11 @@ failures during final destruction cannot retroactively revise cached terminals.
   safety, not every native interleaving. Unexpected local/remote subscription
   notices, native receive source/destination mismatch, and known unsubscribe
   terminate route. Input also queries its intended subscription/count on the
-  first supported channel event of each bounded drain batch. NO_EXPORT is not
+  first supported channel event of each bounded drain batch. Exact subscription
+  queries can report EINVAL when the sender client/port disappears, or
+  ENOENT/ENXIO when the subscription/port is absent; these are route loss,
+  with the original native error preserved, even before announce is ingested.
+  NO_EXPORT is not
   an authentication guarantee.
 - Logical retirement clears data under guard, first terminal out of ring.
   Worker reclaims terminal native handles independently of managed polling;
@@ -144,8 +148,8 @@ codec. The consumer uses public DQD.MIDI API only. The process reports
 individual PASS/UNEXERCISED records; unexercised items are not qualified.
 The second process is an explicitly test-only executable (table flags=1),
 compiled from the actual backend with extra barriers after initial snapshot,
-after native subscription, before an already-pinned send, and before worker
-drain. It uses real independent ALSA fixture ports to test startup mutation,
+after native subscription, before an already-pinned send, before an input
+subscription query, and before worker drain. It uses real independent ALSA fixture ports to test startup mutation,
 abandonment/post-open loss, pinned send/close and FIFO floods. If actual
 receive ENOSPC is not seen, a separately labelled injected negative dequeue
 result exercises the actual worker's loss handling. No such hooks or test
