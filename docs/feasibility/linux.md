@@ -1,9 +1,9 @@
 # Linux ALSA sequencer feasibility — P2
 
-**Awaiting real desktop virtual qualification.** P2 does not implement a
-production backend. Source analysis supports a stronger *completed deletion*
-property for established subscriptions compared with P1's stale new-open race,
-but no universal native-incarnation guarantee has been proved.
+**Desktop virtual qualification completed (conditional feasibility).** P2 does not
+implement a production backend. Actual native observations corroborate a stronger
+*completed deletion* property for established subscriptions; the stale new-open
+race was also reproduced. No universal native-incarnation guarantee is claimed.
 
 ## Starting state / environment
 
@@ -22,13 +22,24 @@ linking the installed `libasound.so.2` directly. Local selftest passed.
 Both smoke and suite reached actual `snd_seq_open(default, DUPLEX,
 NONBLOCK)`, returned -2/ENOENT, exit 77. Native library reported missing
 /dev/snd/seq; executor also reported socket operation not permitted.
-No native initialization, enumeration, subscription, I/O, latency or
-lifetime experiment ran. This is not a simulated backend or an empty
-inventory. Standard pkg-config build is assigned to CI/desktop, not asserted
-from this temporary header/link route. No kernel or development package
-installed in executor. Arm64 build/runtime untested. Linux CI is a separate
-x64 Ubuntu 24.04 build + selftest + native attempt; missing sequencer is
-reported explicitly, not an I/O pass. See [probe README](../../probes/linux/README.md).
+No native initialization, enumeration, subscription, I/O, latency or lifetime
+experiment ran in the executor. This is not a simulated backend or an empty
+inventory. No kernel or development package installed in executor.
+
+Desktop: Ubuntu 26.04 LTS x86_64, kernel 7.0.0-44-generic, GCC C++ 15.2.0,
+ALSA pkg-config and runtime 1.2.15.3, accessible `/dev/snd/seq`. User-supplied
+`host.log` and `suite.log`: normal pkg-config build, native suite exit 0,
+all assertions complete; first-to-last recorded ingress timestamp spans about
+30.5 ms (not total build/run time or latency benchmark). The suite covers
+normal open/enumerate/close itself; separate desktop smoke log not supplied.
+Logs identify the expected probe but do not embed a Git revision. Implementation
+commit `4f5af74e81944fb7ee9776c41defa9ff7638dcc4` (unchanged probe thereafter).
+
+[Linux CI run 50863437965](https://github.com/logiclrd/DQD.MIDI/actions/runs/50863437965)
+on that commit succeeded on Ubuntu 24.04 x64, kernel 7.0.0-1020-azure,
+ALSA 1.2.11. Standard build and selftest passed; native suite -ENOENT, exit 77,
+explicitly NOT EXECUTED for I/O. Desktop supplies the real I/O qualification.
+Arm64 build/runtime untested. See [probe README](../../probes/linux/README.md).
 
 ## Documented API vs versioned implementation
 
@@ -182,20 +193,39 @@ Primary ALSA references: [sequencer interface](https://www.alsa-project.org/alsa
   and precise opening-candidate gating. Probe retains terminal records and
   ports until explicit diagnostic cleanup, not yet production teardown.
 
-## Evidence and pending qualification
+## Evidence and qualification
 
-| Test | Executor / evidence status | Desktop suite |
+The following results come from the user's actual Linux desktop suite, not
+source inference, simulation or CI. The fixture was an independent ALSA client
+with only probe-created virtual ports. Both logs were inspected; no physical
+destination was opened or sent to. The suite ran all P2-T2–T8 assertions and
+ended `RUN mode=suite status=0`. The explicit T5 LIMITATION is a positive
+characterization of a real safety gap, not an assertion failure.
+
+| Test | Actual evidence | Qualification |
 | --- | --- | --- |
-| P2-T1 build and headless availability | Temporary upstream-header build and local selftest PASS; native open -ENOENT, smoke/suite exit 77. Standard build/CI pending. | smoke + suite |
-| P2-T2 inventory and startup lifecycle | Documented APIs, source inference and scripted assertions; not executed | suite |
-| P2-T3 exact bytes, order, unsupported, malformed, burst | Local representation selftest PASS; actual structured exchange not executed | suite |
-| P2-T4 independent exact PC and invalid/stale | Local PC bounds PASS; actual peer delivery not executed | suite |
-| P2-T5 old subscription and stale new open | Source inference only; neither address reuse nor no/actual delivery observed yet | suite |
-| P2-T6 subscriptions, permissions, failures | Source inference only; native rc and independent peer pending | suite |
-| P2-T7 old local FIFO, 100 cycles, worker shutdown, interleaving | Implementation compiled; actual runtime concurrency/port/client reuse untested | suite |
-| P2-T8 FIFO loss | Documented ENOSPC behavior, actual overrun and loss guard in suite not executed | suite |
-| P2-T9 physical input | Optional, not exercised; not in scripted isolation fixture | optional later |
-| x64/arm64 native load/runtime | x64 library link + unavailable path only; arm64 untested | B1/Q1 |
+| P2-T1 build/availability | Normal pkg-config build, selftest, native open/enumeration/close in desktop suite; executor and CI genuinely unavailable (-ENOENT/77). | PASS x64; no empty eligible desktop inventory trial, separate smoke log not supplied; arm64 pending. |
+| P2-T2 inventory | Same-name bidirectional 134:20/21 distinct; non-MIDI port 22 and system/probe controls excluded. After startup snapshot, deletion/recreation of 134:20 retires provisional tokens; rename preserves tokens, disabling/re-enabling WRITE retires only output token 9 and mints 14, client rename preserves unaffected tokens. Client 135:30 actually reused across close/reopen, distinct tokens. | PASS controlled transitions; rapid collapsed historical capabilities and arbitrary cross-client ordering remain unproved. |
+| P2-T3 raw input | 44 expected complete channel messages per each of two independent same-endpoint input generations; exact 7 families, channel 0/15, velocity-zero, bends, unsupported/malformed cases, 20 repeated notes; contiguous per-connection sequence, copied bytes, CLOCK_MONOTONIC ns. Unrelated input independent. | PASS structured virtual messages; physical/raw wire normalization and Stopwatch mapping unverified. |
+| P2-T4 output | Independent fixture at 134:20 decoded C000 and CF7F from selected local sender; alternative same-name sink not addressed; invalid PC rejected and no unsolicited sends. | PASS; native acceptance alone not delivery. |
+| P2-T5 completed reuse | With topology ingress held, delete 134:20 and recreate same address. Old output and both old input subscriptions query -ENOENT; raw subscriber-directed output rc=28 but no peer receipt. Replacement note did not reach either old input. | PASS for controlled completed deletion/recreation, both directions; not a universal concurrent routing theorem. |
+| P2-T5 stale NEW open | While old output token 13 remained observed, NEW local port 133:5 subscribed to replacement 134:20 (rc=0), independent peer received C02A. Release retired old generations 1,2,4,5; unaffected input continued; explicit fresh tokens 21/22 gave correct new input and output C02B. Post-subscribe removal barrier rejected unpublished open. | REPRODUCED same residual pre-observation limitation as P1; local guards PASS. Fault hold and barrier do not prove natural syscall overlap/frequency. |
+| P2-T6 permissions/loss | Third-party NO_EXPORT denial (-EPERM); endpoint owner could add extra route when local SUBS enabled, terminalized on notice. Remote unsubscribe accepted in permissive variant; query -ENOENT, raw subscriber send rc=28, no peer receipt, connection terminalized without retiring presence. Restrictive own-initiated port omitting local SUBS rejected counterpart add/unsubscribe and third-party route (-EPERM); intended subscription remained. Exclusive attempt -EBUSY, absent port -EINVAL, missing sink capability -EPERM. Unexpected direct input source rejected/terminalized. | PASS; ordinary private-port configuration preferable, still not adversarial security or a query+send atomic guarantee. |
+| P2-T7 local lifetime | 100 cycles / 200 input opens with exact local port 42 reuse, queued old event before close, terminal/delete/drain before reopen; new generation only gets new data. Stable independent input got 300 cycle events + one after independent output close. Raw no-drain control on 135:42 retained old 904F64 and new 905064 after delete/recreate: old-event-persisted=1. | PASS guarded trial; raw negative control proves local numeric address + remote address alone insufficient. |
+| P2-T7 concurrent/worker | 64 send attempts before/during delete, 16 after recreate; one pre-recreation receipt C02C, no replacement receipt, old route query -ENOENT, first-native-error=0. Dedicated worker stopped idle (0 events) and active (2 events), error=0, join before native release. All published generations terminal exactly once. | PASS bounded interleaved trial, precise native overlap not established. |
+| P2-T8 native overrun | Input pool set to 32 rc=0; 4096 sends, 4064 sender errors first -EAGAIN; actual input -ENOSPC (-28), not injected, observer valid=0. Both open directions terminalized, all inventory invalidated, old open/send rejected; both clients closed. | PASS real FIFO loss and fail-closed; other native errors not exhaustively induced. |
+| P2-T9 physical | Optional, not exercised. | Deferred; no physical port test command in isolated fixture. |
+| Arm64 and deployment | x64 desktop native exchange, x64 CI/runtime unavailable distinction; runtime shared lib/device optional. | arm64, distribution floor, consumer loading and final ABI deferred. |
+
+The raw local-port reuse result is particularly important for C1: deleting a
+local port does **not** purge its already queued events; a reopened identical
+local and remote address could otherwise misattribute old traffic. A dedicated
+handle per input connection avoids reuse of the same receive FIFO, but does not
+by itself prove safety against delayed direct-address events or cross-handle
+announcement order. If a shared handle is chosen, prove an adequate
+terminal/delete/drain/reuse discipline (including libasound-prefetched events)
+under the production ingestion model; never discard shared topology history
+to clear a single port.
 
 ## Provisional recommendation for C1/B1
 
@@ -215,6 +245,9 @@ tests and native evidence support them; stale new opens remain inherently
 non-atomic. Do not adopt final ABI, native dependency baseline or OS floor
 in P2. Runtime libasound shared library/device availability is optional;
 building the probe needs matching headers and compiler, consumers should
-not need those. Desktop test results are essential before a positive
-Linux feasibility disposition. No package, final .NET Stopwatch mapping,
-physical/ARM64 qualification or production API decided here.
+not need those. Desktop test results support Linux feasibility under the already ratified
+observed-incarnation safety model, with stronger evidence for established
+subscriptions after completed deletion, not atomic incarnation safety. The
+new-open limitation requires Arc Direction acknowledgment for Linux; no change
+to the cross-platform contract is proposed. No package, final .NET Stopwatch
+mapping, physical/ARM64 qualification or production API decided here.
