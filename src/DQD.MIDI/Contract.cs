@@ -19,7 +19,11 @@ public sealed record MidiAvailability(MidiContext? Context, MidiTransportExcepti
     public bool IsAvailable => Context is not null;
 }
 public sealed record MidiTerminal(TerminalReason Reason, MidiDiagnostic? Diagnostic);
-public sealed record MidiInventory(ulong Revision, bool IsAuthoritative, ImmutableArray<MidiEndpoint> Endpoints);
+public sealed record MidiInventory(ulong Revision, bool IsAuthoritative, ImmutableArray<MidiEndpoint> Endpoints)
+{
+    /// <summary>Observation failure while inventory is nonauthoritative, even without an open route.</summary>
+    public MidiDiagnostic? Diagnostic { get; init; }
+}
 public sealed record MidiTopologyChange(ulong Revision, TopologyChangeKind Kind, MidiEndpoint? Endpoint, TerminalReason? Reason);
 public readonly record struct MidiReception(MidiEndpoint Endpoint, int Group, ulong Generation, ulong Sequence, long Timestamp, MidiMessage Message);
 

@@ -1,6 +1,7 @@
 # Common MIDI 1.0 transport (C1)
 
-This is the neutral contract, not a release or a working OS MIDI integration.
+This is the neutral contract, not a release. Linux production integration is
+described in [Linux backend](backends/linux.md); platform qualification is separate.
 The sole managed project targets net10.0. The logical library name is
 DQD.MIDI.Native; the runtime resolves it normally. Eventual native assets
 are runtimes/{win,linux,osx}-{x64,arm64}/native/ with conventional
@@ -98,7 +99,8 @@ authoritative inventory (possibly empty).
 
 On history loss all affected routes and observations are fenced at ingress.
 The reference ABI invalidates the entire context conservatively. Inventory
-becomes nonauthoritative and empty; Invalidated is out of band, with reason
+becomes nonauthoritative and empty; MidiInventory.Diagnostic can describe the
+observer/history failure even without a connection. Invalidated is out of band, with reason
 and revision, even if change ring is full. Missing revision interval is
 explicitly lost, not fabricated changes. Refresh attempts trustworthy
 reconciliation with new tokens; failed observer cannot become an empty

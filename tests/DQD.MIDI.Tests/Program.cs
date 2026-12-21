@@ -106,7 +106,7 @@ internal static class Program
         a.Refresh();Check(a.GetInventory().IsAuthoritative);
         Check(!Get(a,MidiDirection.Input,"renamed").SamePresenceAs(fresh));
         Check(a.TryReadChange()!.Kind==TopologyChangeKind.Invalidated);Check(a.TryReadChange()!.Kind==TopologyChangeKind.Recovered);
-        Fixture.Invalidate(a,true);Check(Throws<MidiTransportException>(a.Refresh).Failure==MidiFailure.HistoryLost);
+        Fixture.Invalidate(a,true);Check(a.GetInventory().Diagnostic is { NativeCode:2, Operation:"observer" });Check(Throws<MidiTransportException>(a.Refresh).Failure==MidiFailure.HistoryLost);
     }
     private static void T4()
     {
@@ -199,6 +199,7 @@ internal static class Program
         Check(Fixture.Capture(c,b.Generation,0,0,0x90,2,2));
         for(int i=0;i<33;i++)Fixture.Upsert(c,2,MidiDirection.Input,"b");
         Check(!c.GetInventory().IsAuthoritative&&b.TryRead()==null&&b.Terminal?.Reason==TerminalReason.HistoryLost);
+        Check(c.GetInventory().Diagnostic is { NativeDomain:1, Operation:"observer" });
         Check(c.TryReadChange()!.Kind==TopologyChangeKind.Invalidated);
     }
     private static void T8()

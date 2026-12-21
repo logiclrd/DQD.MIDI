@@ -15,7 +15,9 @@ Natural alignment, no compiler-dependent enum/bool fields or platform
 structs. Signed 64-bit ticks/codes, unsigned fixed-width counts, tokens,
 masks and flags; pointer size 8 on all six target RIDs. C-compatible layout:
 table 168, endpoint 1184, change 1200, message 32, error 528, terminal 536,
-snapshot 16 bytes. Native static assertions and managed sizeof tests.
+snapshot 16 bytes. For nonauthoritative snapshot, the existing caller-owned
+error out-buffer carries the observation failure even when status is OK.
+Native static assertions and managed sizeof tests.
 Caller-owned buffers, no borrowed receive memory or cross-allocator frees.
 Strings UTF-8 byte arrays with explicit length (0 empty, no null terminator
 required, embedded NUL preserved, maximum 512 bytes). Invalid UTF-8 decoded

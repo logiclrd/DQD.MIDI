@@ -43,8 +43,10 @@ public sealed unsafe class MidiContext : IDisposable
             if (pointer == 0) throw Native.Failure("initialize", Native.Status.Failed);
             try { context = new(api, pointer); }
             catch { api.Destroy(pointer); throw; }
-            if (!context.GetInventory().IsAuthoritative)
-                throw Native.Failure("initial reconciliation", Native.Status.History);
+            var initial = context.GetInventory();
+            if (!initial.IsAuthoritative)
+                throw new MidiTransportException(MidiFailure.HistoryLost,
+                    initial.Diagnostic ?? new("initial reconciliation", 0, 0, "Observation history lost."));
             return new(context, null);
         }
         catch (MidiTransportException e) { context?.Dispose(); return new(null, e); }
@@ -78,7 +80,11 @@ public sealed unsafe class MidiContext : IDisposable
                 throw new InvalidOperationException("Invalid ABI snapshot.");
             var result = ImmutableArray.CreateBuilder<MidiEndpoint>((int)snapshot.Count);
             for (int i = 0; i < snapshot.Count; i++) result.Add(Native.Convert(identity, entries[i]));
-            return new(snapshot.Revision, snapshot.Valid != 0, result.MoveToImmutable());
+            return new(snapshot.Revision, snapshot.Valid != 0, result.MoveToImmutable())
+            {
+                Diagnostic = snapshot.Valid == 0 && error.Domain != 0
+                    ? Native.Diagnostic("observer", error, "Observation history lost.") : null
+            };
         }
     }
 
