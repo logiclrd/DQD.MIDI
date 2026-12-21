@@ -58,6 +58,7 @@ internal static class Program
 
 	private static async Task<int> Run(string[] args)
 	{
+		int mainThread = Environment.CurrentManagedThreadId;
 		bool smoke = args is ["--smoke"];
 		if (args.Length != 0 && !smoke)
 			throw new ArgumentException("Use no arguments, --smoke, or --self-test.");
@@ -72,6 +73,15 @@ internal static class Program
 			return ready && !probe.Failed ? 0 : 1;
 		}
 
+		return RunCommands(probe, trace, mainThread);
+	}
+
+	// This interpreter owns the dedicated MTA main thread. Do not await here:
+	// a continuation can run inline on a WinRT completion thread and block
+	// that thread on the next Console.ReadLine(), starving MIDI callbacks.
+	private static int RunCommands(Probe probe, Trace trace, int mainThread)
+	{
+		trace.Log("command-loop-started", new { mainThread });
 		Console.Error.WriteLine("""
 			Commands (presence tokens are process-local, not ordinals):
 			list | brief | wait | open TOKEN [PRE_MS [POST_MS]] | jobs | join
@@ -82,11 +92,16 @@ internal static class Program
 			Output PC only targets a deliberately selected safe endpoint.
 			quit or EOF stops and closes all ports; --smoke never opens/sends.
 			""");
-		while (Console.ReadLine() is string line)
+		while (true)
 		{
+			if (Environment.CurrentManagedThreadId != mainThread)
+				throw new InvalidOperationException("Command interpreter left its main thread.");
+			if (Console.ReadLine() is not string line)
+				return 0;
 			var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 			if (parts.Length == 0)
 				continue;
+			trace.Log("command-input", new { command = parts[0] });
 			try
 			{
 				static int Number(string s, int max) =>
@@ -97,9 +112,9 @@ internal static class Program
 					case ["quit"]: return 0;
 					case ["list"]: probe.List(); break;
 					case ["brief"]: probe.Brief(); break;
-					case ["wait"]: await probe.WaitInventory(); break;
+					case ["wait"]: probe.WaitInventory().GetAwaiter().GetResult(); break;
 					case ["jobs"]: probe.ListJobs(); break;
-					case ["join"]: await probe.Join(); break;
+					case ["join"]: probe.Join().GetAwaiter().GetResult(); break;
 					case ["open", var token, .. var delays] when delays.Length <= 2:
 						probe.Open(long.Parse(token), delays.Length > 0 ? Number(delays[0], 30000) : 0,
 							delays.Length > 1 ? Number(delays[1], 30000) : 0);
@@ -116,14 +131,13 @@ internal static class Program
 					case ["hold-remove", "out"]: probe.HoldRemove(Direction.Out); break;
 					case ["release-remove", "in"]: probe.ReleaseRemove(Direction.In); break;
 					case ["release-remove", "out"]: probe.ReleaseRemove(Direction.Out); break;
-					case ["stop", "in"]: await probe.StopDirection(Direction.In); break;
-					case ["stop", "out"]: await probe.StopDirection(Direction.Out); break;
-					case ["stop"]: await probe.Stop(); break;
+					case ["stop", "in"]: probe.StopDirection(Direction.In).GetAwaiter().GetResult(); break;
+					case ["stop", "out"]: probe.StopDirection(Direction.Out).GetAwaiter().GetResult(); break;
+					case ["stop"]: probe.Stop().GetAwaiter().GetResult(); break;
 					default: throw new ArgumentException("Unknown command or wrong argument count.");
 				}
 			}
 			catch (Exception ex) { trace.Error("command-error", ex); }
 		}
-		return 0;
 	}
 }
