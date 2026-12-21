@@ -1,9 +1,9 @@
 # Windows MIDI 1.0 feasibility — P1
 
-**Gate unresolved.** This note separates documented API capabilities,
+**Conditional viability; teardown and final Arc Direction decision pending.** This note separates documented API capabilities,
 probe-enforced policy, and native observations. The initial implementation
 was prepared on a Linux executor without a .NET SDK or Windows runtime.
-Windows CI smoke and substantial desktop virtual-loopback qualification succeeded; the critical identity race remains unresolved.
+Windows CI smoke and substantial desktop virtual-loopback qualification succeeded; the critical stale-selection race has been reproduced under synthetic delay.
 Neither a successful native smoke nor a successful state self-test qualifies
 the complete backend.
 
@@ -203,17 +203,26 @@ supplied exact bytes. None is a proposed library dependency.
   observed -> rejection before any native call. 30-second post-result delay
   on input with removal observed -> candidate not published, terminal and
   native disposal successful. No actual overlap with FromIdAsync established.
-- T6c: receiver observed a different-named replacement using the exact
-  same IDs within about 5.6 s. In a subsequent timed-delay trial, sender
-  selected old output presence, FromIdAsync succeeded and published connection
-  8 about 8.17 s before the artificially delayed removal terminalized it;
-  the queued Add then assigned a fresh token with the same full ID.
-  Remote desktop latency prevented sending before removal was applied; the
-  independent receiver excerpt for that specific open is not yet supplied.
-  This is a stale-selection publication under synthetic local delay,
-  not yet proof of replacement delivery or naturally delayed native events.
-  Added manual hold/release controls for one watcher direction and compact
-  inventory to remove the time pressure; qualification pending.
+- T6c: **strict incarnation guarantee demonstrably violated under synthetic local
+  watcher delay.** Two separate desktop processes observed full input/output ID
+  reuse from virtual port A to differently named C. Sender held the output
+  Removed callback before updating state; receiver processed Removed and Added
+  normally and opened C's fresh input token. Sender opened old A output token 4
+  after C existed: native FromIdAsync succeeded, returned the identical ID,
+  and both local guards permitted publication (connection 1). Explicit PC
+  C0 2A was accepted and independently received on C (receiver connection 1,
+  sequence 1). Releasing the hold terminalized sender connection 1 and the
+  queued Added minted a fresh output token 7. No natural delay frequency or
+  actual physical-device race was measured; this is a stale *selection/open*,
+  not proof that a previously opened native port retargets. Manual hold/release
+  worked and the unrelated input watcher remained active. A previous timed
+  trial published a stale open but did not send before removal.
+  User agreed the practical risk is acceptable for continued qualification:
+  observed presence tokens must invalidate on removal, selections must clear
+  rather than transfer to a replacement, and no automatic rebinding is allowed.
+  Document the residual race rather than add arbitrary waits/name fallback.
+  Arc Direction must ratify the final contract; actual FromIdAsync overlap
+  remains unverified.
 - T7 outstanding; T8 absent physical hardware and local stale rejection
   observed, actual native open/send failure paths outstanding.
 
@@ -227,9 +236,9 @@ Windows desktop for device and timing behavior. See the README for commands.
 | --- | --- | --- |
 | Unpackaged x64 activation and watcher start/stop | Observed passing on Windows Server CI and Windows 10 desktop | Desktop projection package version/local self-test |
 | ID-based directional enumeration/open and watcher lifecycle | Documented API; observed passing stable topology and duplicate-name selection | Unicode/rename not exercised |
-| Presence invalidation and byte validation | CI self-test plus observed T3–T5 guards and I/O | T6 critical delayed observation |
-| ID stability and reuse across removal/device replacement | Actual full-ID reuse observed (same and different names); no persistent-identity claim | T6 stale delivery and physical fixtures |
-| Atomic observed-presence + native open | Not provided by documented API; strict guarantee unestablished | T6 actual overlap; independent observation; distinguish synthetic delay |
+| Presence invalidation and byte validation | CI self-test plus observed T3–T5 guards and I/O | T6 stale selection limitation observed |
+| ID stability and reuse across removal/device replacement | Actual full-ID reuse observed (same and different names); no persistent-identity claim | T6 replacement delivery observed; physical fixtures untested |
+| Atomic observed-presence + native open | Not provided by documented API; strict guarantee violated in T6c under synthetic delay | Natural incidence and actual native interval overlap unverified |
 | Output acceptance, error after disconnect | Documented; exact virtual delivery observed in separate receiver; native errors/races unverified | T6/T8 |
 | Raw bytes, callback timing, identical events/order | Exact independent 29-message stimulus observed in order, identical burst preserved | Concurrent native callback ordering remains unverified |
 | Independent loss/close, stale callback behavior and teardown | Local guards implemented; watcher Stopped completion documented; native port quiescence unverified | T5/T7 stress, stop during receive/open |
@@ -238,15 +247,17 @@ Windows desktop for device and timing behavior. See the README for commands.
 
 ## Provisional recommendation to Arc Direction
 
-WinRT is a promising candidate for directional ID-based access and hotplug
-observations. **Do not accept it as a strictly incarnation-safe backend yet.**
-The exposed API has a string-key asynchronous open, separate topology
-notifications and no documented atomic incarnation check. Even successful
-manual runs cannot establish impossibility of an unobserved same-ID race.
-If actual experiments show a stale port silently retargets, or the specified
-strict guarantee cannot be attained without an additional endpoint-instance
-primitive, return to Arc Direction to weigh a different host API or an
-explicit, documented contract limitation. No such relaxation or dependency
-substitution is made by P1. No recommendation to require Windows MIDI
-Services or use WinMM name fallback. C1 must treat observed token, native
-key, connection generation and native lifetime evidence separately.
+WinRT is a viable candidate **with a documented limitation**, subject to
+remaining T7/T8 qualification and Arc Direction's acceptance of the adjusted
+contract. T6c demonstrated that delayed local removal processing can allow
+an explicit stale selection to open and send to a replacement endpoint using
+the same native ID. A presence token identifies an observed incarnation, not
+an independently verified native incarnation. Once observation is retired,
+reject stale selections and terminalize connections; consumers should clear
+selection rather than transfer it to a new presence. No automatic reopening,
+name fallback, artificial waits, or extra enumeration to imply atomicity.
+The user accepted the practical risk in the Step Implementation conversation;
+this is not proof of a natural race's frequency. C1 must treat observed token,
+native key, connection generation and native lifetime evidence separately.
+No alternative backend or mandatory MIDI Services dependency is recommended
+on this evidence alone.
