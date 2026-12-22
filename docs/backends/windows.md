@@ -1,39 +1,67 @@
 # Windows classic WinRT MIDI transport (B2 production implementation)
 
-**Qualification status:** actual x64 and ARM64 native builds and neutral,
-unpackaged activation have passed on Windows Server 2025 (26100) and Windows
-11 ARM64 (26200), respectively, with .NET 10.0.16, Windows SDK 10.0.26100.0
-and MSVC 19.52.37032. Portable policy tests passed on the Linux x64 executor
-(1,268 assertions), as did the common native ABI regression (14,270 assertions).
-All six common contract RIDs and Linux x64/ARM64 build/load/codec CI passed;
-no new actual ALSA exchange on CI (sequencer unavailable).
+**Qualification status (final production revision):** `c738a315f1ed3147982854e70067a28f127c9f70`.
+Actual x64 and ARM64 native builds and neutral, unpackaged activation passed
+on Windows Server 2025 (26100) and Windows 11 ARM64 (26200), respectively,
+with .NET 10.0.16, Windows SDK 10.0.26100.0 and MSVC 19.52.37032.
+[Windows CI 50961547601](https://github.com/logiclrd/DQD.MIDI/actions/runs/50961547601)
+passed on both architectures: three policy repetitions (1,271 assertions each),
+three native fault repetitions (718 assertions each), and production activation
+(37 assertions each). All six fault processes reported zero provider-held
+tickets at exit. The portable policy test also passed locally (1,271 assertions
+with warnings as errors); common native ABI regression previously passed
+14,270 assertions. Final [six-RID common CI](https://github.com/logiclrd/DQD.MIDI/actions/runs/50961547561),
+[Linux x64/ARM64 build/load/codec CI](https://github.com/logiclrd/DQD.MIDI/actions/runs/50961547583)
+and [macOS feasibility CI](https://github.com/logiclrd/DQD.MIDI/actions/runs/50961547611)
+passed; no new actual ALSA exchange on CI (sequencer unavailable).
 
-**Real Windows x64 desktop qualification:** commit `34e283809c09d750ca12c019da1024b0fdfb9e43`,
+**Final real Windows x64 desktop qualification:** user reported successful
+retest following the request for the above revision's x64 artifact,
 Windows 10 build 19045, .NET 10.0.16, unpackaged status 15700, QPC frequency
 10 MHz, isolated loopMIDI fixtures (provider version not reported).
-The ordinary consumer completed 1,380 assertions and the separate test-only
-native fault executable completed 224. Both exact WinRT directional IDs were
+The ordinary consumer completed **1,380 assertions** and the separate test-only
+native fault executable completed **940**. Both exact WinRT directional IDs were
 reused after removal and recreation; fresh selection worked, old input/output
 holders and tokens remained fenced, held topology history contained removal
 and upsert for both directions, and B remained operational. Actual all-seven
 family independent input/output and asymmetric/time/overload cases passed.
-100 open/receive/close cycles took 233 ms, process handles 412 to 402 and
-threads 39 to 39 (process measurements, not proof of provider resource
-quiescence). Native fault tests passed actual watcher stop/reobserver, real
-receive callback paused across close, and real asynchronous issue/result
-boundaries with controlled null/mismatch/HRESULT, retirement, cancellation and
-shutdown. Injected cases are not observed OS errors or real overlapping
-provider loss. Owner was actual MTA and acknowledged Stopped for both watchers;
-provider-held ticket count reached zero at final process checkpoint.
+100 open/receive/close cycles took 199.6602 ms, process handles 414 to 402 and
+threads 40 to 40 (process measurements, not proof of provider resource
+quiescence). Actual watcher stop/reobserver and partial startup cleanup,
+receive callback paused across logical close (including independent owner
+refresh), receive callback held during context shutdown until native access
+drained, Stopped acknowledgment before native access drain, and eight standalone
+owner teardown/recreates passed. Actual asynchronous issue/result boundaries
+with controlled null/mismatch/HRESULT, retirement, cancellation and shutdown
+passed. A modeled delayed WinRT operation demonstrated MTA handoff and
+eventual cleanup; not an observed MIDI provider cancellation timeout.
+Injected cases are not observed OS errors or real overlapping provider loss.
+Owner was actual MTA and acknowledged Stopped for both watchers; failed
+partial startup preserved original injected error, first watcher Start 14 ms,
+cleanup 0 ms (timer resolution), owner joined and watchers released,
+no cleanup error. Provider-held ticket count reached zero once all contexts
+were destroyed, and at each standalone teardown and final checkpoint.
+Earlier desktop revision `34e28380` passed 1,380/224 assertions before the
+factory lifetime and native access drain corrections.
 
-**Remaining automated issue:** ARM64 native fault CTest on workflow
+**Prior intermittent ARM64 native crash:** in
 [50955992978](https://github.com/logiclrd/DQD.MIDI/actions/runs/50955992978)
-segfaulted once after successful build and policy tests, before the buffered
-test executable emitted any checkpoint. Previous ARM64 qualification passed;
-the failure is unexplained, not classified as runner-only. Test-only immediate
-phase logging, Windows Application Error/WER diagnostics and three CI
-iterations (stop on failure) are added to investigate recurrence. No
-production backend change is made based on an unlocalized crash.
+native fault CTest segfaulted after successful build and policy tests; an
+unchanged rerun passed. The failure recurred in
+[50958301204](https://github.com/logiclrd/DQD.MIDI/actions/runs/50958301204)
+creating a new context after confirmed successful partial-start cleanup.
+No fault address or WER record established the exact previous crash location.
+Immediate test-only phase checkpoints, first-chance access violation
+diagnostics, WER lookup on failure and three CI repetitions (stop at first
+failure) remain in place. The concrete C++/WinRT process-global cached
+activation-factory lifetime defect was addressed in `c2e99347` (see below).
+[50959334461](https://github.com/logiclrd/DQD.MIDI/actions/runs/50959334461)
+and the final callback-drain revision passed all three repetitions on both
+native architectures, each with eight additional standalone teardown/recreate
+cycles per fault process; no recurrence. The factory lifetime problem is a
+strong candidate, not a proven attribution of the original crash. Final
+required B2 CI and desktop retest passed; track any recurrence rather than
+classifying the historical crash as a runner-only error.
 
 ## Architecture and deployment
 
@@ -250,7 +278,9 @@ recreate. A CI smoke success is not a virtual exchange result.
 
 Native build/load, real x64 I/O and topology, controlled fault/lifetime
 coverage, common-core and Linux build/load regression have passed as listed
-above. The intermittent ARM64 fault-test crash is under investigation.
+above, including the final lifetime corrections. The historical intermittent
+ARM64 fault-test crash has not recurred after the factory correction; exact
+original fault location was not captured.
 ARM64 I/O, physical/provider coverage and broader resource measurements remain
 deferred; no claim of qualified callback cessation or physical order/latency.
 Broader qualification and NuGet packaging are not part of B2.
