@@ -7,6 +7,49 @@
 #include <mmsystem.h>
 
 namespace {
+// Diagnostic only, never catches or suppresses the exception. Avoid iostream
+// locks in the failing thread; print its native code, PC and module-relative
+// location before returning to the OS exception dispatcher.
+void crash_line(const char* buffer,int length) noexcept {
+    if(length<=0)return;
+    DWORD written=0;
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE),buffer,
+        static_cast<DWORD>(std::min(length,1023)),&written,nullptr);
+}
+void crash_address(const char* label,ULONG_PTR address) noexcept {
+    MEMORY_BASIC_INFORMATION info{};
+    char module[MAX_PATH]{},line[1024]{};
+    ULONG_PTR base=0;
+    if(address&&VirtualQuery(reinterpret_cast<const void*>(address),&info,sizeof(info))) {
+        base=reinterpret_cast<ULONG_PTR>(info.AllocationBase);
+        if(info.Type==MEM_IMAGE)GetModuleFileNameA(static_cast<HMODULE>(info.AllocationBase),module,MAX_PATH);
+    }
+    crash_line(line,std::snprintf(line,sizeof(line),"%s address=0x%llx module=%s base=0x%llx RVA=0x%llx\n",
+        label,static_cast<unsigned long long>(address),module[0]?module:"(unknown)",
+        static_cast<unsigned long long>(base),static_cast<unsigned long long>(address-base)));
+}
+LONG WINAPI trace_access_violation(EXCEPTION_POINTERS* fault) noexcept {
+    const auto& record=*fault->ExceptionRecord;
+    if(record.ExceptionCode!=EXCEPTION_ACCESS_VIOLATION&&record.ExceptionCode!=EXCEPTION_ILLEGAL_INSTRUCTION&&
+        record.ExceptionCode!=EXCEPTION_STACK_OVERFLOW&&record.ExceptionCode!=EXCEPTION_IN_PAGE_ERROR)
+        return EXCEPTION_CONTINUE_SEARCH;
+    // Guard against a diagnostic fault or concurrent exceptions. The original
+    // exception still propagates in every case, including failed diagnostics.
+    static std::atomic_flag active=ATOMIC_FLAG_INIT;
+    if(active.test_and_set())return EXCEPTION_CONTINUE_SEARCH;
+    char line[1024]{};
+    crash_line(line,std::snprintf(line,sizeof(line),
+        "Native first-chance fault code=0x%08lx thread=%lu parameters=%lu access=0x%llx target=0x%llx\n",
+        record.ExceptionCode,GetCurrentThreadId(),record.NumberParameters,
+        static_cast<unsigned long long>(record.NumberParameters>0?record.ExceptionInformation[0]:0),
+        static_cast<unsigned long long>(record.NumberParameters>1?record.ExceptionInformation[1]:0)));
+    crash_address("fault PC",reinterpret_cast<ULONG_PTR>(record.ExceptionAddress));
+#if defined(_M_ARM64)
+    crash_address("ARM64 LR",fault->ContextRecord->Lr);
+#endif
+    active.clear();
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 unsigned assertions=0;
 void check(bool ok,const char* why){++assertions;if(!ok)throw std::runtime_error(why);}
 template<class F> void until(dm_context& ctx,F predicate,const char* why) {
@@ -272,7 +315,11 @@ int main(int argc,char** argv) {
     // of which test phase completed. Only the test/command thread emits traces.
     std::cout<<std::unitbuf;
     std::cerr<<std::unitbuf;
+    // Preserve fault address diagnostics even where WER is disabled on CI.
+    // First-chance reports alone are not failures; CTest still checks exit.
+    const auto exception_handler=AddVectoredExceptionHandler(1,trace_access_violation);
     try {
+        check(exception_handler!=nullptr,"native diagnostic exception observer installed");
         std::cout<<"Native fault checkpoint: begin test process\n";
         check(argc==1||argc==3,"usage: windows_native_fault_tests [fixture-name exact-id-file]");
         dm_api api{};check(dqd_midi_get_api(DM_VERSION,sizeof(api),&api)==DM_OK&&api.flags==1,"test-only table");

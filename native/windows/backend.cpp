@@ -35,6 +35,10 @@ struct TestStartupCleanup {
     bool worker_finished=false,watchers_released=false,input_stop_ack=false;
     long long input_start_ms=0,cleanup_ms=0;
 };
+void test_owner_checkpoint(const char* phase) noexcept {
+    std::fprintf(stderr,"Native owner thread %lu: %s\n",GetCurrentThreadId(),phase);
+    std::fflush(stderr);
+}
 thread_local TestStartupCleanup test_failed_startup;
 enum class TestOpenFault { None, NullResult, Mismatch, Error };
 struct TestControl {
@@ -176,16 +180,31 @@ struct Watch {
     unsigned registered=0;
     bool started=false;
     void start(const std::shared_ptr<Core>& c,unsigned dir,uint64_t epoch) {
+#ifdef DM_WINDOWS_TEST_ONLY
+        test_owner_checkpoint(dir==DM_INPUT?"input selector":"output selector");
+#endif
         auto selector=dir==DM_INPUT?MidiInPort::GetDeviceSelector():MidiOutPort::GetDeviceSelector();
         auto properties=single_threaded_vector<hstring>({L"System.Devices.InterfaceEnabled",L"System.ItemNameDisplay"});
+#ifdef DM_WINDOWS_TEST_ONLY
+        test_owner_checkpoint(dir==DM_INPUT?"create input watcher":"create output watcher");
+#endif
         object=DeviceInformation::CreateWatcher(selector,properties,DeviceInformationKind::DeviceInterface);
         if(!object)throw local_error(DM_FAILED,"CreateWatcher returned null");
+#ifdef DM_WINDOWS_TEST_ONLY
+        test_owner_checkpoint(dir==DM_INPUT?"register input callbacks":"register output callbacks");
+#endif
         token[0]=object.Added([t=ticket(c),dir,epoch](auto const&,DeviceInformation const& a) noexcept {add_callback(t,dir,epoch,a);});++registered;
         token[1]=object.Updated([t=ticket(c),dir,epoch](auto const&,DeviceInformationUpdate const& a) noexcept {update_callback(t,dir,epoch,a);});++registered;
         token[2]=object.Removed([t=ticket(c),dir,epoch](auto const&,DeviceInformationUpdate const& a) noexcept {remove_callback(t,dir,epoch,a);});++registered;
         token[3]=object.EnumerationCompleted([t=ticket(c),dir,epoch](auto const&,auto const&) noexcept {enumerated_callback(t,dir,epoch);});++registered;
         token[4]=object.Stopped([t=ticket(c),dir,epoch](DeviceWatcher const& sender,auto const&) noexcept {stopped_callback(t,dir,epoch,sender);});++registered;
+#ifdef DM_WINDOWS_TEST_ONLY
+        test_owner_checkpoint(dir==DM_INPUT?"start input watcher":"start output watcher");
+#endif
         object.Start();started=true;
+#ifdef DM_WINDOWS_TEST_ONLY
+        test_owner_checkpoint(dir==DM_INPUT?"input Start returned":"output Start returned");
+#endif
     }
     dm_error revoke() noexcept {
         dm_error e{};
@@ -598,8 +617,12 @@ void refresh_owner(dm_context& ctx,Request& request) noexcept {
 }
 void owner(dm_context& ctx) noexcept {
     auto& c=*ctx.state;
+#ifdef DM_WINDOWS_TEST_ONLY
+    test_owner_checkpoint("RoInitialize");
+#endif
     Apartment apartment;
 #ifdef DM_WINDOWS_TEST_ONLY
+    test_owner_checkpoint("RoInitialize returned");
     ctx.test_init_result=apartment.result;
     ctx.test_apartment_result=CoGetApartmentType(&ctx.test_apartment,&ctx.test_qualifier);
 #endif
@@ -608,6 +631,9 @@ void owner(dm_context& ctx) noexcept {
         c.initial_done=true;c.worker_finished=true;kick(c);return;
     }
     auto initial=start_watchers(ctx,false);
+#ifdef DM_WINDOWS_TEST_ONLY
+    test_owner_checkpoint(initial?"initial watchers reconciled":"initial watcher start failed");
+#endif
     {std::lock_guard lock(c.mutex);c.initial_done=true;kick(c);}
     if(initial)for(;;) {
         uint64_t version;bool stop;Request* refresh;
