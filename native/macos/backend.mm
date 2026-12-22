@@ -301,36 +301,45 @@ bool metadata_required() noexcept {
 #ifdef DM_HAS_UMP_METADATA
 // Copy only bounded plain values. Distinct masks are device relative. No
 // support complement is inferred from protocol, static blocks or addressability.
-bool copy_cache(Metadata& result,dm_error& error) noexcept API_AVAILABLE(macos(15.0)) {
+bool copy_endpoint(MIDIUMPEndpoint* endpoint,Metadata& result,dm_error& error) {
+    if(!pthread_main_np()){error=local_error(DM_DISPATCH_FAILED,"UMP endpoint read not on OS main thread");return false;}
+    if(@available(macOS 15.0,*)){
+        auto* blocks=endpoint.functionBlocks;
+        if(blocks.count>32){error=local_error(DM_CAPACITY,"UMP function-block capacity");return false;}
+        GroupKnowledge input{},output{};
+        for(MIDIUMPFunctionBlock* block in blocks){
+            auto direction=unsigned(block.direction),first=unsigned(block.firstGroup),span=unsigned(block.totalGroupsSpanned);
+            bool enabled=block.isEnabled;
+            input.add(direction,first,span,enabled,2);
+            output.add(direction,first,span,enabled,1);
+        }
+        if(!input.valid||!output.valid){error=local_error(DM_HISTORY,"Contradictory UMP function-block metadata");return false;}
+        MetaEntry a{endpoint.MIDISource,DM_INPUT,input.supported,input.unsupported};
+        MetaEntry b{endpoint.MIDIDestination,DM_OUTPUT,output.supported,output.unsupported};
+        if((!a.ref&&!b.ref)||(a.ref&&!meta_insert(result,a))||(b.ref&&!meta_insert(result,b))){
+            error=local_error(DM_HISTORY,"Missing or ambiguous UMP directional ref association");return false;
+        }
+        return true;
+    }
+    error=local_error(DM_FAILED,"UMP endpoint metadata unavailable");return false;
+}
+bool copy_cache(Metadata& result,dm_error& error) noexcept {
     if(!pthread_main_np()){error=local_error(DM_DISPATCH_FAILED,"UMP cache read not on OS main thread");return false;}
-    @autoreleasepool {
-        @try {
-            auto* manager=MIDIUMPEndpointManager.sharedInstance;
-            if(!manager){error=local_error(DM_FAILED,"initialize CoreMIDI UMP endpoint manager");return false;}
-            auto* endpoints=manager.UMPEndpoints;
-            if(!endpoints||endpoints.count>DM_MAX_ENDPOINTS){error=local_error(DM_CAPACITY,"UMP cache endpoint capacity or unavailable cache");return false;}
-            for(MIDIUMPEndpoint* endpoint in endpoints){
-                auto* blocks=endpoint.functionBlocks;
-                if(blocks.count>32){error=local_error(DM_CAPACITY,"UMP function-block capacity");return false;}
-                GroupKnowledge input{},output{};
-                for(MIDIUMPFunctionBlock* block in blocks){
-                    auto direction=unsigned(block.direction),first=unsigned(block.firstGroup),span=unsigned(block.totalGroupsSpanned);
-                    bool enabled=block.isEnabled;
-                    input.add(direction,first,span,enabled,2);
-                    output.add(direction,first,span,enabled,1);
-                }
-                if(!input.valid||!output.valid){error=local_error(DM_HISTORY,"Contradictory UMP function-block metadata");return false;}
-                MetaEntry a{endpoint.MIDISource,DM_INPUT,input.supported,input.unsupported};
-                MetaEntry b{endpoint.MIDIDestination,DM_OUTPUT,output.supported,output.unsupported};
-                if((!a.ref&&!b.ref)||(a.ref&&!meta_insert(result,a))||(b.ref&&!meta_insert(result,b))){
-                    error=local_error(DM_HISTORY,"Missing or ambiguous UMP directional ref association");return false;
-                }
+    if(@available(macOS 15.0,*)){
+        @autoreleasepool {
+            @try {
+                auto* manager=MIDIUMPEndpointManager.sharedInstance;
+                if(!manager){error=local_error(DM_FAILED,"initialize CoreMIDI UMP endpoint manager");return false;}
+                auto* endpoints=manager.UMPEndpoints;
+                if(!endpoints||endpoints.count>DM_MAX_ENDPOINTS){error=local_error(DM_CAPACITY,"UMP cache endpoint capacity or unavailable cache");return false;}
+                for(MIDIUMPEndpoint* endpoint in endpoints)if(!copy_endpoint(endpoint,result,error))return false;
+                return true;
+            } @catch(NSException* exception) {(void)exception;
+                error=local_error(DM_HISTORY,"Read CoreMIDI UMP endpoint metadata");return false;
             }
-        } @catch(NSException* exception) {(void)exception;
-            error=local_error(DM_HISTORY,"Read CoreMIDI UMP endpoint metadata");return false;
         }
     }
-    return true;
+    error=local_error(DM_FAILED,"UMP cache unavailable");return false;
 }
 #endif
 
@@ -341,7 +350,8 @@ bool copy_cache(Metadata& result,dm_error& error) noexcept API_AVAILABLE(macos(1
 // loses trustworthy history rather than silently downgrading known groups.
 void apply_metadata(Registry& r,Metadata next,MIDIEndpointRef source,MIDIEndpointRef destination,
                     bool removed,bool added) noexcept {
-    auto old=r.metadata_valid?r.metadata:Metadata{};
+    auto old=r.metadata;
+    const bool had_baseline=r.metadata_valid;
     auto exact=[&](const MetaEntry& item){return item.direction==DM_INPUT?item.ref==source:item.ref==destination;};
     for(const auto& item:old)if(item.ref){
         auto* new_item=meta_find(next,item.ref,item.direction);
@@ -350,7 +360,7 @@ void apply_metadata(Registry& r,Metadata next,MIDIEndpointRef source,MIDIEndpoin
             if(new_item)new_item->blocked=item.blocked;
             else if(!meta_insert(next,item)){metadata_loss_locked(r,local_error(DM_CAPACITY,"UMP removal journal capacity"));return;}
         }
-        if(!new_item&&item.blocked==MetaBlock::None){
+        if(had_baseline&&!new_item&&item.blocked==MetaBlock::None){
             if(!removed||!exact(item)){
                 metadata_loss_locked(r,local_error(DM_HISTORY,"Unexplained disappearance from UMP metadata cache"));
                 return;
@@ -359,7 +369,10 @@ void apply_metadata(Registry& r,Metadata next,MIDIEndpointRef source,MIDIEndpoin
             if(!meta_insert(next,blocked)){metadata_loss_locked(r,local_error(DM_CAPACITY,"UMP removal marker capacity"));return;}
         }
     }
-    if(removed)for(auto& item:next)if(item.ref&&exact(item))item.blocked=MetaBlock::ManagerRemoved;
+    if(removed)for(auto& item:next)if(item.ref&&exact(item)){
+        auto* previous=meta_find(old,item.ref,item.direction);
+        item.blocked=previous&&previous->blocked==MetaBlock::NativeRemoved?MetaBlock::NativeRemoved:MetaBlock::ManagerRemoved;
+    }
     // If invalidated previously, a newly captured whole cache is a fresh
     // baseline only; existing contexts remain invalid until explicit Refresh.
     r.metadata=next;r.metadata_valid=true;r.metadata_error={};
@@ -381,11 +394,12 @@ void apply_metadata(Registry& r,Metadata next,MIDIEndpointRef source,MIDIEndpoin
     }
 }
 #ifdef DM_HAS_UMP_METADATA
-void metadata_notice(NSNotification* note) noexcept API_AVAILABLE(macos(15.0)) {
+void metadata_notice(NSNotification* note) noexcept {
     if(!pthread_main_np()){
         metadata_loss(local_error(DM_DISPATCH_FAILED,"UMP metadata notification not on OS main thread"));return;
     }
-    @autoreleasepool {
+    if(@available(macOS 15.0,*)){
+      @autoreleasepool {
         @try {
             MIDIUMPEndpoint* endpoint=note.userInfo[MIDIUMPEndpointObjectKey];
             if(!endpoint){
@@ -399,10 +413,24 @@ void metadata_notice(NSNotification* note) noexcept API_AVAILABLE(macos(15.0)) {
             bool added=[note.name isEqualToString:MIDIUMPEndpointWasAddedNotification];
             Metadata next{};dm_error error{};
             if(!copy_cache(next,error)){metadata_loss(error);return;}
+            if(!removed){
+                // Copy the event's object now, not merely its identity and
+                // a later worker-side getter. Disagreement/missing association
+                // is loss of trustworthy history, not a silent unknown mask.
+                Metadata event{};
+                if(!copy_endpoint(endpoint,event,error)){metadata_loss(error);return;}
+                for(const auto& item:event)if(item.ref){
+                    auto* cached=meta_find(next,item.ref,item.direction);
+                    if(!cached||cached->supported!=item.supported||cached->unsupported!=item.unsupported){
+                        metadata_loss(local_error(DM_HISTORY,"UMP notification and cache directional facts disagree"));return;
+                    }
+                }
+            }
             auto* r=registry();if(!r)return;
             std::lock_guard lock(r->mutex);
             apply_metadata(*r,next,source,destination,removed,added);
         } @catch(NSException* exception) {(void)exception;metadata_loss(local_error(DM_HISTORY,"Read UMP metadata notification"));}
+      }
     }
 }
 #endif
