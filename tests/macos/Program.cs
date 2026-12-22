@@ -91,6 +91,10 @@ internal static class Program
         }
         return result!;
     }
+    private static void Removed(MidiContext c,uint source,uint destination)
+    {
+        Until(()=>c.GetInventory().IsAuthoritative&&Find(c,MidiDirection.Input,source)==null&&Find(c,MidiDirection.Output,destination)==null,"authoritative source/destination removal");
+    }
     private static MidiReception Read(MidiConnection r)
     {
         MidiReception? message=null;
@@ -173,9 +177,33 @@ internal static class Program
         peer.Command("burst 0 48 "+burst);
         Until(()=>overloaded.Terminal!=null,"actual capture overload");
         Check(overloaded.Terminal?.Reason==TerminalReason.Overload&&overloaded.TryRead()==null&&alternate.Terminal==null,"overload isolation and terminal");
-        peer.Command("drop 0");peer.Command("drop 1");
+        peer.Command("drop 0");Removed(c,replacement.Source,replacement.Dest);Removed(independent,replacement.Source,replacement.Dest);
+        peer.Command("drop 1");Removed(c,b.Source,b.Dest);Removed(independent,b.Source,b.Dest);
         Console.WriteLine("B3-T6/T8: removal/replacement, actual capture overload");
         _=otherDest;
+    }
+    private static void OfflineSuite(Peer peer)
+    {
+        using var c=Context();
+        var a=peer.Add(0);var b=peer.Add(1);
+        var source=Get(c,MidiDirection.Input,a.Source);
+        using var old=c.OpenInput(source,3);
+        using var unaffected=c.OpenInput(Get(c,MidiDirection.Input,b.Source),3);
+        peer.Emit(0,0x23903c01);
+        // No managed topology drain across the rapid property-only cycle.
+        peer.Command("offline 0");peer.Command("online 0");
+        Until(()=>old.Terminal!=null,"rapid offline/online fences old native generation");
+        Check(old.Terminal?.Reason==TerminalReason.EndpointLost&&old.TryRead()==null,"old data and observed incarnation retired");
+        MidiEndpoint? fresh=null;
+        Until(()=>{fresh=Find(c,MidiDirection.Input,a.Source);return fresh!=null&&!fresh.SamePresenceAs(source);},"fresh online observation on exact ref");
+        Check(unaffected.Terminal==null,"unrelated source survived property change");
+        Check(Throws<MidiTransportException>(()=>c.OpenInput(source,3)).Failure==MidiFailure.Stale,"old property-loss selection rejected");
+        using var recovered=c.OpenInput(fresh!,3);
+        peer.Emit(0,0x23c00700);
+        Check(Read(recovered).Message==new MidiMessage(0xc0,7),"fresh online route input");
+        peer.Command("drop 0");Removed(c,a.Source,a.Dest);
+        peer.Command("drop 1");Removed(c,b.Source,b.Dest);
+        Console.WriteLine("B3-T2/T6: actual rapid virtual endpoint offline/online without managed topology drain");
     }
     private static void MetadataSuite(Peer peer)
     {
@@ -185,6 +213,9 @@ internal static class Program
             Console.WriteLine("B3-T3 actual mutable fixture UNAVAILABLE; declaration/unknown capability is not positive metadata qualification.");return;
         }
         uint source=uint.Parse(result[1]),dest=uint.Parse(result[2]);
+        var initialInput=Get(c,MidiDirection.Input,source);
+        var initialOutput=Get(c,MidiDirection.Output,dest);
+        Console.WriteLine($"Metadata initial support: input 5={initialInput.GetGroupSupport(5)} output 3={initialOutput.GetGroupSupport(3)}");
         MidiEndpoint? input=null,output=null;
         Until(()=>{
             input=Find(c,MidiDirection.Input,source);output=Find(c,MidiDirection.Output,dest);
@@ -202,6 +233,7 @@ internal static class Program
         Throws<MidiTransportException>(()=>c.OpenOutput(output!,3));
         using var recovered=c.OpenOutput(Get(c,MidiDirection.Output,dest),3);
         peer.Command("drop-meta");
+        Removed(c,source,dest);
         Console.WriteLine("B3-T3: actual directional discovered metadata and disable/restore");
     }
     public static int Main(string[] args)
@@ -212,7 +244,16 @@ internal static class Program
         Check(Task.WaitAll(preparation,Timeout),"concurrent process preparation completed");
         foreach(var p in preparation)Check(p.Result.IsInitialized,$"prepare: {p.Result.Error?.Diagnostic}");
         Check(MidiContext.TryInitializeProcess().IsInitialized,"repeat preparation");
-        using(var peer=new Peer(args[0])){MainSuite(peer);MetadataSuite(peer);}
+        using(var peer=new Peer(args[0]))
+        {
+            switch(args.Length>1?args[1]:"main")
+            {
+                case "main":MainSuite(peer);break;
+                case "offline":OfflineSuite(peer);break;
+                case "metadata":MetadataSuite(peer);break;
+                default:throw new ArgumentException("Unknown test mode.");
+            }
+        }
         using(var last=Context())Check(last.GetInventory().IsAuthoritative,"context recreation after peer/context exit");
         Console.WriteLine($"B3 production public consumer: {assertions} assertions");
         return 0;

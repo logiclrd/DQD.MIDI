@@ -126,9 +126,28 @@ module teardown are not falsely claimed qualified.
   the exact new source (Intel ref 13070370; ARM64 8048674). The initial
   timeout printed a pre-wait diagnostic, so it is not evidence of the final
   snapshot status or absent native notifications. No production I/O passed.
-  Independent cross-process native control and final snapshot/trace diagnostic
-  added for discrimination. This is a new supported-host qualification failure,
-  not the ratified unsupported prior-owner case.
+  Subsequent independent native controls on both hosts established actual Add
+  and Remove delivery and matching snapshots. Diagnostic product runs on
+  source `fa308f46378e3e20caa4bfe9f600b2d7874ef0b2` isolated the defect to
+  `MIDIEndpointGetEntity` returning -10842 on legitimate virtual endpoints.
+- [50978318352](https://github.com/logiclrd/DQD.MIDI/actions/runs/50978318352),
+  source `d5c65e3555cf0f6c8282c806afe2322126dd5aed`: on Intel and ARM64,
+  separate native cross-process controls confirmed entity=0, -10842 with a
+  successful exact-ref UID query. The production correction handles this
+  combination as parentless, without treating arbitrary property failures
+  as absence. Actual neutral .NET consumer passed duplicate labels/ref
+  distinction, exact channel voice input/output at groups 0/3/15 (33 output
+  words), timing brackets, Unicode rename, same-UID replacement with new refs,
+  100 close/reopen cycles (200 opens), capture overload and unrelated route
+  isolation. Both runs then failed creating a new context immediately after
+  the fixture's final endpoint removals (OSStatus -50 validating a vanished
+  ref); the overall jobs are **failed**, not a complete B3 pass. The fixture
+  now waits on authoritative removal and separates main, rapid offline and
+  optional metadata runs into fresh processes. No claim of reliable metadata
+  discovery yet.
+- Native controlled partial-activation failure (14 assertions) and
+  capture-owner/parent/group/ingress policy (24 assertions) passed on both;
+  these do not establish actual late callback or provider-side resource release.
 
 On macOS build and test using:
 
@@ -140,7 +159,9 @@ python3 tests/macos/cross_process.py build-macos/cross_process_loader \
     build-macos/libcross_process_observer.dylib build-macos/macos_peer
 dotnet build tests/macos/MacConsumer.csproj -c Release -o build-macos/consumer
 cp build-macos/libDQD.MIDI.Native.dylib build-macos/consumer/
-dotnet build-macos/consumer/MacConsumer.dll build-macos/macos_peer
+for mode in main offline metadata; do
+    dotnet build-macos/consumer/MacConsumer.dll build-macos/macos_peer "$mode"
+done
 ```
 
 The independent peer is test-only, creates isolated virtual devices in a
