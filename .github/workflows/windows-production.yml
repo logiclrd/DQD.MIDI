@@ -1,0 +1,42 @@
+name: Windows production transport
+on:
+  push:
+    paths: ['native/**', 'src/**', 'tests/windows/**', '.github/workflows/windows-production.yml']
+  pull_request:
+    paths: ['native/**', 'src/**', 'tests/windows/**', '.github/workflows/windows-production.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-production:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            arch: x64
+          - os: windows-11-arm
+            arch: ARM64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build, ABI/export checks, native fault tests and neutral consumer
+        shell: pwsh
+        run: |
+          & ./tests/windows/run.ps1 -Architecture ${{ matrix.arch }} -Output windows-product *>&1 | Tee-Object windows-production.log
+          if (!$?) { throw 'Windows qualification failed' }
+          'Native WinRT virtual traffic not executed on CI; requires explicitly selected virtual fixture.' >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-production-${{ matrix.arch }}
+          path: windows-production.log
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: windows-product-${{ matrix.arch }}
+          path: windows-product/
