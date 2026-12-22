@@ -63,7 +63,7 @@ int main() {
     ticket.reset();next.reset();CHECK(tickets==0);
     // Exercise the actual reconciliation algorithm with an exact synthetic
     // enumeration source. No impossible refs passed to CoreMIDI.
-    dm_context model{};model.core=std::make_shared<Core>();model.core->anchor=&not_started;
+    dm_context model{};model.core=std::make_shared<Core>();model.core->anchor=&not_started;model.anchor=&not_started;
     auto& m=*model.core;CHECK(register_context(model));
     Candidates snapshot{};snapshot[0]=a;snapshot[1]=b;
     const auto read_inventory=[&](Candidates& result,dm_error&) noexcept {result=snapshot;return true;};
@@ -143,6 +143,117 @@ int main() {
     CHECK(registry_state->metadata_valid&&!m.valid);
     CHECK(reconcile_using(m,true,&e,read_inventory)==DM_OK&&m.valid);
     CHECK(observed(m,11,DM_INPUT)->info.presence!=known.presence);
+    // Simulate posting-thread ingress while actual main work has not run.
+    // No synthetic ref is sent to CoreMIDI, and no handler waits for main.
+    auto pending_known=observed(m,11,DM_INPUT)->info;
+    auto pending_route=published(m,observed(m,11,DM_INPUT),3);
+    auto pending_sibling=published(m,observed(m,12,DM_INPUT),3);
+    // On a capable runtime actually post a Foundation notification on a
+    // worker with only an opaque NSObject identity (no CoreMIDI getters would
+    // succeed on this object). Failure to return would deadlock this join.
+    bool foundation_posted=false;
+#ifdef DM_HAS_UMP_METADATA
+    if(@available(macOS 15.0,*)){
+        @autoreleasepool {
+            NSObject* opaque=[NSObject new];
+            NSNotificationCenter* center=[NSNotificationCenter new];
+            id token=[center addObserverForName:MIDIUMPEndpointWasUpdatedNotification object:nil queue:nil
+                usingBlock:^(NSNotification* n){metadata_notice(n);}];
+            CHECK(token);
+            {
+                std::lock_guard guard(registry_state->mutex);
+                CHECK(registry_state->identities.add({reinterpret_cast<uintptr_t>((__bridge void*)opaque),11,0}));
+            }
+            std::thread poster([&]{
+                @autoreleasepool {
+                    CHECK(!pthread_main_np());
+                    [center postNotificationName:MIDIUMPEndpointWasUpdatedNotification object:nil
+                        userInfo:@{MIDIUMPEndpointObjectKey:opaque}];
+                }
+            });
+            poster.join();
+            [center removeObserver:token];
+            MetaEvent envelope{};
+            {
+                std::lock_guard guard(registry_state->mutex);
+                CHECK(registry_state->meta_events.pop(envelope)&&envelope.envelope&&envelope.source==11);
+                registry_state->identities={};
+            }
+            // Release on actual main; do not attempt manager getters on our
+            // deliberately non-CoreMIDI fixture object.
+            (void)(__bridge_transfer id)envelope.envelope;
+            foundation_posted=true;
+        }
+    }
+#endif
+    if(!foundation_posted){
+        std::thread poster([&]{
+            std::lock_guard guard(registry_state->mutex);
+            CHECK(queue_meta_locked(*registry_state,{nullptr,MetaKind::Updated,11,0,0}));
+        });
+        poster.join();
+    }
+    CHECK(m.metadata_pending&&m.dirty&&m.valid);
+    CHECK(route(m,pending_route)->terminal.reason==DM_GROUP_LOST&&!route(m,pending_sibling)->terminal.reason);
+    dm_snapshot unavailable{};dm_endpoint results[DM_MAX_ENDPOINTS]{};
+    CHECK(::snapshot(&model,&unavailable,results,DM_MAX_ENDPOINTS,&e)==DM_OK&&!unavailable.valid&&!unavailable.count&&e.domain);
+    CHECK(begin(&model,pending_known.presence,pending_known.selection[3],DM_INPUT,3,&rejected,&e)==DM_HISTORY&&!rejected);
+    CHECK(read(&model,pending_route,&message)==DM_TERMINAL);
+    CHECK(read(&model,pending_sibling,&message)==DM_EMPTY);
+    CHECK(reconcile_using(m,true,&e,read_inventory)==DM_HISTORY&&m.valid&&m.metadata_pending);
+    // Resolve on the simulated main path; an unrelated existing route is
+    // never retired, old affected selections cannot be revived.
+    {
+        std::lock_guard guard(registry_state->mutex);
+        registry_state->meta_events.clear();
+        apply_metadata(*registry_state,supported,11,0,false,false);
+        set_meta_pending_locked(*registry_state,false);
+    }
+    CHECK(reconcile_using(m,false,&e,read_inventory)==DM_OK&&!m.metadata_pending&&m.valid);
+    CHECK(reserve(m,pending_known.presence,pending_known.selection[3],DM_INPUT,3,&rejected)==DM_STALE);
+    CHECK(!route(m,pending_sibling)->terminal.reason);
+    // Prepublication worker reservation meets unresolved identity: publish
+    // must return (not wait) even if invoked by actual main while it is paused.
+    auto target=observed(m,11,DM_INPUT)->info;
+    uint64_t unpublished=0;
+    CHECK(reserve(m,target.presence,target.selection[3],DM_INPUT,3,&unpublished)==DM_OK);
+    route(m,unpublished)->pending=true;
+    {
+        std::lock_guard guard(registry_state->mutex);
+        CHECK(queue_meta_locked(*registry_state,{nullptr,MetaKind::Updated,0,0,0}));
+    }
+    CHECK(publish(&model,unpublished,&e)==DM_HISTORY);
+    CHECK(!route(m,unpublished)->published);
+    cancel(&model,unpublished);reclaim(model);CHECK(!route(m,unpublished));
+    {
+        std::lock_guard guard(registry_state->mutex);
+        registry_state->meta_events.clear();
+        apply_metadata(*registry_state,supported,11,0,false,false);
+        set_meta_pending_locked(*registry_state,false);
+    }
+    CHECK(reconcile_using(m,false,&e,read_inventory)==DM_OK);
+    // Overflow is sticky loss (not dropping an event and continuing with
+    // previously confirmed capability), even without consumer drain.
+    {
+        std::lock_guard guard(registry_state->mutex);
+        for(unsigned i=0;i<NoticeCapacity;++i)CHECK(queue_meta_locked(*registry_state,{nullptr,MetaKind::Updated,0,0,0}));
+        CHECK(!queue_meta_locked(*registry_state,{nullptr,MetaKind::Updated,0,0,0}));
+        CHECK(registry_state->metadata_overflow&&!registry_state->metadata_valid&&!m.valid);
+        registry_state->meta_events.clear();registry_state->metadata_overflow=false;
+        apply_metadata(*registry_state,supported,11,0,false,false);
+        set_meta_pending_locked(*registry_state,false);
+    }
+    CHECK(m.invalidation&&route(m,pending_sibling)->terminal.reason==DM_HISTORY_LOST);
+    CHECK(reconcile_using(m,true,&e,read_inventory)==DM_OK&&m.valid);
+    // Publication before loss is terminal after loss, no unpublished route
+    // or stale receive generation survives a cancel/reclaim.
+    auto ready=observed(m,11,DM_INPUT)->info;
+    uint64_t ready_gen=0;CHECK(reserve(m,ready.presence,ready.selection[3],DM_INPUT,3,&ready_gen)==DM_OK);
+    CHECK(publish(&model,ready_gen,&e)==DM_OK);
+    ingress({NoticeKind::Removed,11,51,kMIDIObjectType_Source});
+    CHECK(read(&model,ready_gen,&message)==DM_TERMINAL);
+    dm_terminal terminal_value{};CHECK(terminal(&model,ready_gen,&terminal_value)==DM_OK&&terminal_value.reason==DM_ROUTE_LOST);
+    cancel(&model,ready_gen);reclaim(model);CHECK(!route(m,ready_gen));
     unregister_context(model);
     std::printf("B3 controlled native policy/capture owner PASS: %u assertions; no native MIDI traffic or late-provider occurrence claimed\n",assertions);
 }

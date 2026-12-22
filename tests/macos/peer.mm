@@ -145,13 +145,16 @@ int main(){
                                 <<"; enabled="<<bool(endpoint.isEnabled)<<" blocks="<<endpoint.mutableFunctionBlocks.count<<std::endl;
                             // Public writable property is an alternative configuration
                             // candidate, not evidence of registration or discovery.
-                            endpoint.mutableFunctionBlocks=@[inputBlock,outputBlock];
-                            std::cerr<<"mutableFunctionBlocks setter count="<<endpoint.mutableFunctionBlocks.count<<std::endl;
+                            if(!endpoint.isEnabled&&endpoint.mutableFunctionBlocks.count!=2){
+                                endpoint.mutableFunctionBlocks=@[inputBlock,outputBlock];
+                                std::cerr<<"mutableFunctionBlocks setter count="<<endpoint.mutableFunctionBlocks.count<<std::endl;
+                            }
                             if(endpoint.mutableFunctionBlocks.count!=2){
                                 std::cout<<"UNAVAILABLE registerFunctionBlocks and property configuration failed"<<std::endl;continue;
                             }
                         }
-                        if(![endpoint setEnabled:YES error:&error]){
+                        error=nil;
+                        if(!endpoint.isEnabled&&![endpoint setEnabled:YES error:&error]&&!endpoint.isEnabled){
                             std::cout<<"UNAVAILABLE setEnabled "<<(error.localizedDescription.UTF8String?:"no NSError")<<std::endl;continue;
                         }
                         std::cerr<<"metadata enable: enabled="<<bool(endpoint.isEnabled)<<" blocks="<<endpoint.functionBlocks.count
@@ -171,7 +174,10 @@ int main(){
                         MIDIUMPMutableFunctionBlock* block=inputBlock;
                         const bool ok=op=="drop-meta"?[endpoint setEnabled:NO error:&error]:
                             [block setEnabled:op=="enable-meta" error:&error];
-                        if(ok)std::cout<<"OK"<<std::endl;
+                        bool desired=op=="enable-meta";
+                        bool actual=op=="drop-meta"?endpoint.isEnabled:block.isEnabled;
+                        std::cerr<<"metadata change "<<op<<" returned="<<ok<<" actual="<<actual<<" desired="<<desired<<std::endl;
+                        if(ok||actual==desired)std::cout<<"OK"<<std::endl;
                         else std::cout<<"ERR metadata change "<<(error.localizedDescription.UTF8String?:"failed")<<std::endl;
                     }else std::cout<<"ERR metadata unavailable"<<std::endl;
                     continue;

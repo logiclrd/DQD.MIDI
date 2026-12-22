@@ -53,6 +53,54 @@ state is held by native infrastructure. Both actual macOS architectures
 must qualify this implementation and the independent mutable fixture.
 No new actual metadata qualification is claimed yet.
 
+## Off-main notification delivery investigation
+
+[Intel production PR job 157786913302](https://github.com/logiclrd/DQD.MIDI/actions/runs/51098472068/job/157786913302)
+on `097cc02eb69e18ace710d4ee79dd2bacf8732b25` passed real ordinary
+transport (378 assertions), offline (23), 12 repeated exact removals (46),
+and all four dispatch error modes (6 each). Native raw ABI (56), anchor
+(52), partial-start failure (14), policy (69) and protocol (466) passed.
+Only metadata mode failed: the independent protocol-2 mutable endpoint
+reported two blocks and enabled state even though registerFunctionBlocks
+returned NO and no NSError. The consumer received a manager notification
+on a non-main thread, invalidating history under the then-current code.
+This is a real delivery-thread finding, not proof that off-main getters
+are safe. ARM64 jobs were cancelled before execution on these runs.
+
+The SDK says the local manager cache is updated on the actual OS main
+thread; it does not promise the posting thread of NSNotificationCenter
+notifications. With queue:nil the observer runs directly on that posting
+thread. Instead of requesting mainQueue delivery (which may synchronously
+wait for the queue) or calling dispatch_sync, the callback now copies
+only the Foundation notification kind and opaque object identity and
+retains a bounded Foundation notification envelope for subsequent main
+access. No manager, block, or endpoint property is touched there. A
+plain identity map copied from the main cache and backed by bounded
+main-owned strong pins permits immediate exact endpoint/group retirement.
+Unknown identity establishes the same temporary native reconciliation
+barrier until resolved: inventory is nonauthoritative and read/send/open
+cannot cross it. Known unrelated routes are not terminally retired.
+A pending main phase cannot cause synchronous publication/refresh/create
+to wait for the host's main thread: they return the existing
+reconciliation-pending history diagnostic. No reverse callback, nested
+main pump, polling, or process-retained dispatcher.
+
+A single process-owned CFRunLoopSource in main common modes drains the
+bounded inbox on verified actual main, with no manager getter under
+native authority locks. Each notification contributes an exact ordered
+fence; the current copied cache supplies actual final masks, never an
+inferred intermediate state. Thus two notices with equal final masks
+still fence the old selection before application drain. Envelope retains
+are released on actual main (overflow balances the extra Foundation retain
+on the posting thread while the original callback envelope is alive).
+Cache/envelope disagreement, missing exact identity, excessive inbox or
+unstable observation fails closed; a new trustworthy baseline and explicit
+refresh can create new tokens. Strong pins prevent pointer reuse while a
+plain identity is published. Worker uses only copied plain metadata.
+Event bursts and changed native epochs are reconciled within bounded
+work, not a private main-thread polling loop. Final real qualification
+of this revised path is required.
+
 ## Historical first continuation (blocked at second architectural gate)
 
 The matched v2 ABI exposes an explicit process preparation entry. Negotiating
@@ -213,7 +261,7 @@ python3 tests/macos/cross_process.py build-macos/cross_process_loader \
     build-macos/libcross_process_observer.dylib build-macos/macos_peer
 dotnet build tests/macos/MacConsumer.csproj -c Release -o build-macos/consumer
 cp build-macos/libDQD.MIDI.Native.dylib build-macos/consumer/
-for mode in main offline metadata; do
+for mode in main offline metadata history ownership wrong-thread throw late throw-after-post; do
     dotnet build-macos/consumer/MacConsumer.dll build-macos/macos_peer "$mode"
 done
 ```

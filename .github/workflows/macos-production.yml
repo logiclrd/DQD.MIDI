@@ -57,7 +57,7 @@ jobs:
           python3 - <<'PY'
           import subprocess
           results = {}
-          for mode in ("main", "offline", "metadata", "history", "wrong-thread", "throw", "late", "throw-after-post"):
+          for mode in ("main", "offline", "metadata", "history", "ownership", "wrong-thread", "throw", "late", "throw-after-post"):
               print("B3 real consumer mode:", mode, flush=True)
               try:
                   results[mode] = subprocess.run(["dotnet", "build-macos/consumer/MacConsumer.dll", "build-macos/macos_peer", mode], timeout=180).returncode

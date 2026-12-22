@@ -37,7 +37,7 @@ struct Core : State<DataCapacity,ControlCapacity> {
     Ring<Notice,NoticeCapacity> notices;
     Candidates inventory{};
     uint64_t ingress=0;
-    bool dirty=false, initial=true, observer_failed=false;
+    bool dirty=false, initial=true, observer_failed=false, metadata_pending=false;
     Anchor* anchor=nullptr;
 };
 std::atomic<unsigned> tickets{0};
@@ -116,6 +116,7 @@ enum class MetaBlock : unsigned { None, NativeRemoved, ManagerRemoved };
 struct MetaEntry {
     MIDIEndpointRef ref=0; uint32_t direction=0,supported=0,unsupported=0;
     MetaBlock blocked=MetaBlock::None;
+    uint64_t native_removal=0;
 };
 using Metadata=std::array<MetaEntry,DM_MAX_ENDPOINTS*2>;
 MetaEntry* meta_find(Metadata& m,MIDIEndpointRef ref,uint32_t dir) noexcept {
@@ -127,19 +128,55 @@ bool meta_insert(Metadata& m,MetaEntry item) noexcept {
     for(auto& slot:m)if(!slot.ref){slot=item;return true;}
     return false;
 }
+// Foundation notification envelopes are retained only until the native main
+// source drains them. The owner never dereferences them. Copied identities
+// are pointer values, backed by main-thread-owned strong pins (no reuse).
+enum class MetaKind : uint8_t { Added, Removed, Updated };
+struct MetaIdentity { uintptr_t object=0; MIDIEndpointRef source=0,destination=0; };
+struct Identities {
+    std::array<MetaIdentity,DM_MAX_ENDPOINTS*33> items{};
+    unsigned count=0;
+    const MetaIdentity* find(uintptr_t object) const noexcept {
+        if(object)for(unsigned i=0;i<count;++i)if(items[i].object==object)return &items[i];
+        return nullptr;
+    }
+    bool add(MetaIdentity item) noexcept {
+        if(!item.object||count==items.size()||find(item.object))return false;
+        items[count++]=item;return true;
+    }
+};
+struct MetaEvent {
+    void* envelope=nullptr; // ARC retained NSNotification, released only by main
+    MetaKind kind=MetaKind::Updated;
+    MIDIEndpointRef source=0,destination=0; // immediately known via copied identity
+    uint64_t serial=0;
+};
+struct ResolvedMeta {
+    MetaKind kind=MetaKind::Updated;
+    MIDIEndpointRef source=0,destination=0;
+    uint64_t serial=0;
+};
 struct Registry {
     std::mutex mutex;
     std::array<dm_context*,ContextCapacity> contexts{};
     Metadata metadata{};
-    bool metadata_valid=true;
+    bool metadata_valid=true,metadata_pending=false,metadata_overflow=false;
+    uint64_t meta_serial=0;
     dm_error metadata_error{};
+    Identities identities{};
+    Ring<MetaEvent,NoticeCapacity> meta_events;
+    CFRunLoopSourceRef meta_source=nullptr;
+    CFRunLoopRef meta_loop=nullptr;
 };
 // Never destruct this guard concurrently with an infrastructure callback.
 Registry* registry() noexcept {static Registry* const result=new(std::nothrow) Registry;return result;}
 bool register_context(dm_context& ctx) noexcept {
     auto* r=registry();if(!r)return false;
     std::lock_guard lock(r->mutex);
-    for(auto& entry:r->contexts)if(!entry){entry=&ctx;ctx.registered=true;return true;}
+    for(auto& entry:r->contexts)if(!entry){
+        {std::lock_guard core(ctx.core->mutex);ctx.core->metadata_pending=r->metadata_pending;ctx.core->dirty=r->metadata_pending;}
+        entry=&ctx;ctx.registered=true;return true;
+    }
     return false;
 }
 void unregister_context(dm_context& ctx) noexcept {
@@ -227,18 +264,57 @@ void metadata_loss_locked(Registry& r,dm_error error) noexcept {
         c.anchor->kick();
     }
 }
-void metadata_loss(dm_error error) noexcept {
+[[maybe_unused]] void metadata_loss(dm_error error) noexcept {
     auto* r=registry();if(!r)return;
     std::lock_guard lock(r->mutex);metadata_loss_locked(*r,error);
+}
+// Pending is an admission barrier, NOT loss of observation history. The
+// snapshot is temporarily nonauthoritative; ordinary API calls can return
+// the existing reconciliation-pending diagnostic, never wait on main.
+void set_meta_pending_locked(Registry& r,bool pending) noexcept {
+    r.metadata_pending=pending;
+    for(auto* ctx:r.contexts)if(ctx){
+        auto& c=*ctx->core;
+        {
+            std::lock_guard lock(c.mutex);
+            if(c.stopped)continue;
+            if(c.ingress==UINT64_MAX){c.observer_failed=true;invalidate(c,DM_HISTORY_LOST);}
+            else ++c.ingress;
+            c.metadata_pending=pending;c.dirty=true;signal(c);
+        }
+        // While pending, only already-retired resource reclamation can run.
+        c.anchor->kick();
+    }
+}
+void meta_fence_locked(Registry& r,MetaKind kind,MIDIEndpointRef source,MIDIEndpointRef destination) noexcept {
+    auto note_kind=kind==MetaKind::Removed?NoticeKind::Removed:NoticeKind::Group;
+    if(source)ingress_locked(r,{note_kind,source,0,kMIDIObjectType_Source});
+    if(destination)ingress_locked(r,{note_kind,destination,0,kMIDIObjectType_Destination});
+}
+[[maybe_unused]] bool queue_meta_locked(Registry& r,MetaEvent event) noexcept {
+    // Always establish the barrier before returning to the posting thread,
+    // including an unknown identity. Known refs are retired immediately;
+    // unknown refs cannot be used until the main thread resolves their notice.
+    set_meta_pending_locked(r,true);
+    if(r.meta_serial==UINT64_MAX||r.meta_events.count==NoticeCapacity){
+        r.metadata_overflow=true;
+        metadata_loss_locked(r,local_error(DM_HISTORY,"UMP notification inbox capacity or serial exhausted"));
+        return false;
+    }
+    event.serial=++r.meta_serial;
+    if(event.source||event.destination)meta_fence_locked(r,event.kind,event.source,event.destination);
+    return r.meta_events.push(event);
 }
 void ingress(Notice note) noexcept {
     auto* r=registry();if(!r)return;
     std::lock_guard registration(r->mutex);
+    if(r->meta_serial!=UINT64_MAX)++r->meta_serial;
+    else if(r->meta_source)metadata_loss_locked(*r,local_error(DM_HISTORY,"UMP/native notification serial exhausted"));
     if(note.kind==NoticeKind::Removed&&endpoint_type(note.type)){
         const auto dir=(note.type&~uint32_t(kMIDIObjectType_ExternalMask))==kMIDIObjectType_Source?DM_INPUT:DM_OUTPUT;
         if(auto* entry=meta_find(r->metadata,note.object,dir)){
             if(entry->blocked==MetaBlock::ManagerRemoved)*entry={};
-            else entry->blocked=MetaBlock::NativeRemoved;
+            else {entry->blocked=MetaBlock::NativeRemoved;entry->native_removal=r->meta_serial;}
         }
     }
     // When native endpoint history itself is invalid, cached association
@@ -299,24 +375,34 @@ bool metadata_required() noexcept {
     return false;
 }
 #ifdef DM_HAS_UMP_METADATA
-// Copy only bounded plain values. Distinct masks are device relative. No
-// support complement is inferred from protocol, static blocks or addressability.
-bool copy_endpoint(id object,Metadata& result,dm_error& error) {
+struct MainObjects { NSArray* pins=nil; bool draining=false; }; // actual main only; never destruct at exit
+MainObjects* main_objects() noexcept {static auto* p=new(std::nothrow) MainObjects;return p;}
+// Copy only bounded plain values. The pins prevent pointer reuse until the
+// copied identity map is replaced. No endpoint/block getter on a worker.
+bool copy_endpoint(id object,Metadata& result,dm_error& error,Identities* identities=nullptr,NSMutableArray* pins=nil) {
     if(!pthread_main_np()){error=local_error(DM_DISPATCH_FAILED,"UMP endpoint read not on OS main thread");return false;}
     if(@available(macOS 15.0,*)){
         MIDIUMPEndpoint* endpoint=object;
         auto* blocks=endpoint.functionBlocks;
         if(blocks.count>32){error=local_error(DM_CAPACITY,"UMP function-block capacity");return false;}
+        auto source=endpoint.MIDISource,dest=endpoint.MIDIDestination;
+        auto pin=[&](id value){
+            if(!identities)return true;
+            if(!identities->add({reinterpret_cast<uintptr_t>((__bridge void*)value),source,dest}))return false;
+            [pins addObject:value];return true;
+        };
+        if(!pin(endpoint)){error=local_error(DM_HISTORY,"Ambiguous UMP endpoint identity");return false;}
         GroupKnowledge input{},output{};
         for(MIDIUMPFunctionBlock* block in blocks){
+            if(!pin(block)){error=local_error(DM_HISTORY,"Ambiguous UMP function-block identity");return false;}
             auto direction=unsigned(block.direction),first=unsigned(block.firstGroup),span=unsigned(block.totalGroupsSpanned);
             bool enabled=block.isEnabled;
             input.add(direction,first,span,enabled,2);
             output.add(direction,first,span,enabled,1);
         }
         if(!input.valid||!output.valid){error=local_error(DM_HISTORY,"Contradictory UMP function-block metadata");return false;}
-        MetaEntry a{endpoint.MIDISource,DM_INPUT,input.supported,input.unsupported};
-        MetaEntry b{endpoint.MIDIDestination,DM_OUTPUT,output.supported,output.unsupported};
+        MetaEntry a{source,DM_INPUT,input.supported,input.unsupported};
+        MetaEntry b{dest,DM_OUTPUT,output.supported,output.unsupported};
         if((!a.ref&&!b.ref)||(a.ref&&!meta_insert(result,a))||(b.ref&&!meta_insert(result,b))){
             error=local_error(DM_HISTORY,"Missing or ambiguous UMP directional ref association");return false;
         }
@@ -324,7 +410,7 @@ bool copy_endpoint(id object,Metadata& result,dm_error& error) {
     }
     error=local_error(DM_FAILED,"UMP endpoint metadata unavailable");return false;
 }
-bool copy_cache(Metadata& result,dm_error& error) noexcept {
+bool copy_cache(Metadata& result,Identities& identities,NSMutableArray* pins,dm_error& error) noexcept {
     if(!pthread_main_np()){error=local_error(DM_DISPATCH_FAILED,"UMP cache read not on OS main thread");return false;}
     if(@available(macOS 15.0,*)){
         @autoreleasepool {
@@ -333,7 +419,7 @@ bool copy_cache(Metadata& result,dm_error& error) noexcept {
                 if(!manager){error=local_error(DM_FAILED,"initialize CoreMIDI UMP endpoint manager");return false;}
                 auto* endpoints=manager.UMPEndpoints;
                 if(!endpoints||endpoints.count>DM_MAX_ENDPOINTS){error=local_error(DM_CAPACITY,"UMP cache endpoint capacity or unavailable cache");return false;}
-                for(MIDIUMPEndpoint* endpoint in endpoints)if(!copy_endpoint(endpoint,result,error))return false;
+                for(MIDIUMPEndpoint* endpoint in endpoints)if(!copy_endpoint(endpoint,result,error,&identities,pins))return false;
                 return true;
             } @catch(NSException* exception) {(void)exception;
                 error=local_error(DM_HISTORY,"Read CoreMIDI UMP endpoint metadata");return false;
@@ -344,96 +430,218 @@ bool copy_cache(Metadata& result,dm_error& error) noexcept {
 }
 #endif
 
-// Process a copied metadata notification in native authority order. Even
-// equal final masks after a named update are an ambiguous transition: fence
-// the exact affected endpoint. Retain a bounded removal marker while the
-// other native feed has not caught up. An unexplained vanished cache entry
-// loses trustworthy history rather than silently downgrading known groups.
-void apply_metadata(Registry& r,Metadata next,MIDIEndpointRef source,MIDIEndpointRef destination,
-                    bool removed,bool added) noexcept {
+// A batch is one observed notification journal plus a current main-thread
+// cache. Each exact event fences even when its final masks are equal.
+void apply_metadata_batch(Registry& r,Metadata next,const ResolvedMeta* events,unsigned count) noexcept {
     auto old=r.metadata;
     const bool had_baseline=r.metadata_valid;
-    auto exact=[&](const MetaEntry& item){return item.direction==DM_INPUT?item.ref==source:item.ref==destination;};
+    auto last=[&](const MetaEntry& item)->const ResolvedMeta* {
+        for(unsigned i=count;i>0;--i){const auto& e=events[i-1];
+            if(item.direction==DM_INPUT?item.ref==e.source:item.ref==e.destination)return &e;
+        }
+        return nullptr;
+    };
     for(const auto& item:old)if(item.ref){
         auto* new_item=meta_find(next,item.ref,item.direction);
-        if(item.blocked==MetaBlock::NativeRemoved&&new_item&&!(added&&exact(item)))new_item->blocked=item.blocked;
-        if(item.blocked==MetaBlock::ManagerRemoved&&!(added&&exact(item))){
+        const auto* event=last(item);
+        const bool added=event&&event->kind==MetaKind::Added;
+        const bool removed=event&&event->kind==MetaKind::Removed;
+        if(item.blocked==MetaBlock::NativeRemoved&&new_item&&!(added&&event->serial>item.native_removal)){
+            new_item->blocked=item.blocked;new_item->native_removal=item.native_removal;
+        }
+        if(item.blocked==MetaBlock::ManagerRemoved&&!added){
             if(new_item)new_item->blocked=item.blocked;
             else if(!meta_insert(next,item)){metadata_loss_locked(r,local_error(DM_CAPACITY,"UMP removal journal capacity"));return;}
         }
         if(had_baseline&&!new_item&&item.blocked==MetaBlock::None){
-            if(!removed||!exact(item)){
-                metadata_loss_locked(r,local_error(DM_HISTORY,"Unexplained disappearance from UMP metadata cache"));
-                return;
+            if(!removed){
+                metadata_loss_locked(r,local_error(DM_HISTORY,"Unexplained disappearance from UMP metadata cache"));return;
             }
             auto blocked=item;blocked.blocked=MetaBlock::ManagerRemoved;
             if(!meta_insert(next,blocked)){metadata_loss_locked(r,local_error(DM_CAPACITY,"UMP removal marker capacity"));return;}
         }
     }
-    if(removed)for(auto& item:next)if(item.ref&&exact(item)){
-        auto* previous=meta_find(old,item.ref,item.direction);
-        item.blocked=previous&&previous->blocked==MetaBlock::NativeRemoved?MetaBlock::NativeRemoved:MetaBlock::ManagerRemoved;
+    for(auto& item:next)if(item.ref){
+        const auto* event=last(item);
+        if(event&&event->kind==MetaKind::Removed){
+            const auto* previous=meta_find(old,item.ref,item.direction);
+            if(previous&&previous->blocked==MetaBlock::NativeRemoved){
+                item.blocked=MetaBlock::NativeRemoved;item.native_removal=previous->native_removal;
+            }else item.blocked=MetaBlock::ManagerRemoved;
+        }
     }
-    // If invalidated previously, a newly captured whole cache is a fresh
-    // baseline only; existing contexts remain invalid until explicit Refresh.
+    // Fence resolved events in ingress order. Known identities were already
+    // fenced by the posting callback; repeating is conservative and makes
+    // unmapped identities safe before the pending admission barrier is lifted.
+    for(unsigned i=0;i<count;++i)meta_fence_locked(r,events[i].kind,events[i].source,events[i].destination);
     r.metadata=next;r.metadata_valid=true;r.metadata_error={};
     for(auto& item:next)if(item.ref){
         auto* previous=meta_find(old,item.ref,item.direction);
         const bool changed=!previous||previous->supported!=item.supported||previous->unsupported!=item.unsupported||previous->blocked!=item.blocked;
-        if(!changed&&!exact(item))continue;
+        if(!changed&&!last(item))continue;
         auto type=uint32_t(item.direction==DM_INPUT?kMIDIObjectType_Source:kMIDIObjectType_Destination);
         if(item.blocked==MetaBlock::ManagerRemoved)
             ingress_locked(r,{NoticeKind::Removed,item.ref,0,type});
         else if(item.blocked==MetaBlock::None)
             ingress_locked(r,{NoticeKind::Group,item.ref,0,type,0,true,item.supported,item.unsupported});
     }
-    // A remove notification could precede our initial copy or follow a
-    // native removal. Fence its exact refs even when no entry survives.
-    if(removed){
-        for(auto item:{MetaEntry{source,DM_INPUT},MetaEntry{destination,DM_OUTPUT}})if(item.ref&&!meta_find(next,item.ref,item.direction))
-            ingress_locked(r,{NoticeKind::Removed,item.ref,0,uint32_t(item.direction==DM_INPUT?kMIDIObjectType_Source:kMIDIObjectType_Destination)});
-    }
+}
+// Controlled tests use the same batch transition without any Objective-C objects.
+[[maybe_unused]] void apply_metadata(Registry& r,Metadata next,MIDIEndpointRef source,MIDIEndpointRef destination,
+                    bool removed,bool added) noexcept {
+    ResolvedMeta event{removed?MetaKind::Removed:added?MetaKind::Added:MetaKind::Updated,source,destination,r.meta_serial+1};
+    apply_metadata_batch(r,next,&event,1);
 }
 #ifdef DM_HAS_UMP_METADATA
+// Synchronous Foundation delivery does not promise the posting thread is
+// main. Only Foundation's immutable envelope and opaque identities are
+// examined here. Never call a CoreMIDI object getter, dispatch_sync, or wait.
 void metadata_notice(NSNotification* note) noexcept {
-    if(!pthread_main_np()){
-        metadata_loss(local_error(DM_DISPATCH_FAILED,"UMP metadata notification not on OS main thread"));return;
-    }
     if(@available(macOS 15.0,*)){
-      @autoreleasepool {
-        @try {
-            MIDIUMPEndpoint* endpoint=note.userInfo[MIDIUMPEndpointObjectKey];
-            if(!endpoint){
-                MIDIUMPFunctionBlock* block=note.userInfo[MIDIUMPFunctionBlockObjectKey];
-                endpoint=block.UMPEndpoint;
-            }
-            if(!endpoint){metadata_loss(local_error(DM_HISTORY,"UMP metadata notification without endpoint"));return;}
-            auto source=endpoint.MIDISource,destination=endpoint.MIDIDestination;
-            if(!source&&!destination){metadata_loss(local_error(DM_HISTORY,"UMP metadata notification without directional refs"));return;}
-            bool removed=[note.name isEqualToString:MIDIUMPEndpointWasRemovedNotification];
-            bool added=[note.name isEqualToString:MIDIUMPEndpointWasAddedNotification];
-            Metadata next{};dm_error error{};
-            if(!copy_cache(next,error)){metadata_loss(error);return;}
-            if(!removed){
-                // Copy the event's object now, not merely its identity and
-                // a later worker-side getter. Disagreement/missing association
-                // is loss of trustworthy history, not a silent unknown mask.
-                Metadata event{};
-                if(!copy_endpoint(endpoint,event,error)){metadata_loss(error);return;}
-                for(const auto& item:event)if(item.ref){
-                    auto* cached=meta_find(next,item.ref,item.direction);
-                    if(!cached||cached->supported!=item.supported||cached->unsupported!=item.unsupported){
-                        metadata_loss(local_error(DM_HISTORY,"UMP notification and cache directional facts disagree"));return;
+        @autoreleasepool {
+            @try {
+                MetaEvent event{};
+                event.kind=[note.name isEqualToString:MIDIUMPEndpointWasRemovedNotification]?MetaKind::Removed:
+                    [note.name isEqualToString:MIDIUMPEndpointWasAddedNotification]?MetaKind::Added:MetaKind::Updated;
+                id object=note.userInfo[MIDIUMPEndpointObjectKey];
+                if(!object)object=note.userInfo[MIDIUMPFunctionBlockObjectKey];
+                auto* r=registry();if(!r)return;
+                // Retain an owned Foundation notification for subsequent main
+                // access only. The worker never accesses its payload.
+                event.envelope=(__bridge_retained void*)note;
+                bool queued=false;
+                {
+                    std::lock_guard guard(r->mutex);
+                    if(auto* identity=r->identities.find(reinterpret_cast<uintptr_t>((__bridge void*)object))){
+                        event.source=identity->source;event.destination=identity->destination;
                     }
+                    queued=queue_meta_locked(*r,event);
+                    if(r->meta_source){CFRunLoopSourceSignal(r->meta_source);CFRunLoopWakeUp(r->meta_loop);}
+                }
+                if(!queued){
+                    // Only the extra Foundation retain is balanced here; no
+                    // manager/object property or cleanup is performed.
+                    (void)(__bridge_transfer id)event.envelope;
+                }
+            } @catch(NSException* exception) {(void)exception;metadata_loss(local_error(DM_HISTORY,"Read UMP notification envelope"));}
+        }
+    }
+}
+
+bool resolve_meta(MetaEvent event,ResolvedMeta& out,dm_error& error) noexcept {
+    if(!pthread_main_np()){error=local_error(DM_DISPATCH_FAILED,"Resolve UMP notification not on main");return false;}
+    @autoreleasepool {
+        @try {
+            NSNotification* note=(__bridge_transfer NSNotification*)event.envelope;
+            out={event.kind,event.source,event.destination,event.serial};
+            if(@available(macOS 15.0,*)){
+                MIDIUMPEndpoint* endpoint=note.userInfo[MIDIUMPEndpointObjectKey];
+                if(!endpoint){
+                    MIDIUMPFunctionBlock* block=note.userInfo[MIDIUMPFunctionBlockObjectKey];
+                    endpoint=block.UMPEndpoint;
+                }
+                const auto source=endpoint?endpoint.MIDISource:0,destination=endpoint?endpoint.MIDIDestination:0;
+                if((source&&event.source&&source!=event.source)||(destination&&event.destination&&destination!=event.destination)){
+                    error=local_error(DM_HISTORY,"UMP notification identity changed directional ref");return false;
+                }
+                if(source)out.source=source;
+                if(destination)out.destination=destination;
+                if(!out.source&&!out.destination){error=local_error(DM_HISTORY,"UMP notification has no exact directional refs");return false;}
+                return true;
+            }
+        } @catch(NSException* exception) {(void)exception;error=local_error(DM_HISTORY,"Resolve UMP metadata notification");return false;}
+    }
+    error=local_error(DM_FAILED,"UMP notification API unavailable");return false;
+}
+
+// Bounded journal draining on a process-resident native main-run-loop source.
+// Native ingress never waits for this source. No getters under registry/core
+// locks, no nested pump or managed callback. Coalesce only the cache read,
+// never the individual event fences. If the journal changes during the read,
+// extend the batch and retry within a fixed work budget.
+void drain_metadata(Registry& r,bool initial=false) noexcept {
+    if(!pthread_main_np()){metadata_loss(local_error(DM_DISPATCH_FAILED,"UMP main source executed off main"));return;}
+    auto* objects=main_objects();
+    if(!objects){metadata_loss(local_error(DM_FAILED,"Allocate UMP main source state"));return;}
+    if(objects->draining)return;
+    objects->draining=true;
+    struct Reset {bool& flag;~Reset(){flag=false;}} reset{objects->draining};
+    @autoreleasepool {
+      @try {
+        std::array<ResolvedMeta,NoticeCapacity> resolved{};
+        unsigned used=0;bool lost=false;dm_error failure{};
+        for(unsigned attempt=0;attempt<8;++attempt){
+            Ring<MetaEvent,NoticeCapacity> batch;
+            uint64_t serial=0;
+            {
+                std::lock_guard guard(r.mutex);
+                if(!r.metadata_pending&&!r.meta_events.count)return;
+                batch=r.meta_events;r.meta_events.clear();
+                if(r.metadata_overflow){
+                    lost=true;r.metadata_overflow=false;
+                    failure=local_error(DM_HISTORY,"UMP notification inbox overflow");
+                }
+                serial=r.meta_serial;
+            }
+            MetaEvent event{};
+            while(batch.pop(event)){
+                ResolvedMeta item{};dm_error error{};
+                if(!resolve_meta(event,item,error)){lost=true;failure=error;continue;}
+                if(used==resolved.size()){lost=true;failure=local_error(DM_CAPACITY,"UMP notification batch capacity");continue;}
+                resolved[used++]=item;
+            }
+            Metadata next{};Identities ids{};
+            NSMutableArray* pins=[NSMutableArray array];
+            dm_error copy_error{};
+            const bool copied=copy_cache(next,ids,pins,copy_error);
+            // An event naming a nonremoved endpoint must be reflected in
+            // the resulting cache unless a later exact removal explains it.
+            bool missing=false;
+            if(copied&&!lost)for(unsigned i=0;i<used;++i)if(resolved[i].kind!=MetaKind::Removed){
+                const auto& item=resolved[i];
+                for(auto ref:{MetaEntry{item.source,DM_INPUT},MetaEntry{item.destination,DM_OUTPUT}})if(ref.ref&&!meta_find(next,ref.ref,ref.direction)){
+                    bool removed=false;
+                    for(unsigned j=i+1;j<used;++j)if(resolved[j].kind==MetaKind::Removed&&
+                        (ref.direction==DM_INPUT?ref.ref==resolved[j].source:ref.ref==resolved[j].destination))removed=true;
+                    if(!removed)missing=true;
                 }
             }
-            auto* r=registry();if(!r)return;
-            std::lock_guard lock(r->mutex);
-            apply_metadata(*r,next,source,destination,removed,added);
-        } @catch(NSException* exception) {(void)exception;metadata_loss(local_error(DM_HISTORY,"Read UMP metadata notification"));}
+            {
+                std::lock_guard guard(r.mutex);
+                if(r.meta_events.count||r.metadata_overflow||r.meta_serial!=serial){
+                    // A notification/native event occurred during copy.
+                    // Remain fenced and retry on the next bounded iteration.
+                    if(attempt!=7)continue;
+                    metadata_loss_locked(r,local_error(DM_HISTORY,"UMP main-thread cache reconciliation did not stabilize"));
+                    if(r.meta_events.count||r.metadata_overflow){
+                        CFRunLoopSourceSignal(r.meta_source);CFRunLoopWakeUp(r.meta_loop);
+                        return; // queued envelopes still owned by main inbox
+                    }
+                    set_meta_pending_locked(r,false);return;
+                }
+                if(missing){lost=true;failure=local_error(DM_HISTORY,"UMP event absent from main-thread cache");}
+                if(lost||!copied)metadata_loss_locked(r,lost?failure:copy_error);
+                // After loss a fresh snapshot can support explicit Refresh,
+                // but must not resurrect existing observations or routes.
+                if(copied&&!missing&&!(initial&&lost)){
+                    apply_metadata_batch(r,next,resolved.data(),used);
+                    r.identities=ids;
+                }
+                set_meta_pending_locked(r,false);
+            }
+            if(copied&&!missing&&!(initial&&lost))objects->pins=pins;
+            return;
+        }
+      } @catch(NSException* exception) {
+        (void)exception;
+        std::lock_guard guard(r.mutex);
+        metadata_loss_locked(r,local_error(DM_HISTORY,"Drain UMP metadata notification inbox"));
+        if(r.meta_events.count){CFRunLoopSourceSignal(r.meta_source);CFRunLoopWakeUp(r.meta_loop);}
+        else set_meta_pending_locked(r,false);
       }
     }
 }
+void metadata_perform(void* info) noexcept {drain_metadata(*static_cast<Registry*>(info));}
 #endif
 dm_status initialize_metadata(dm_error* error) noexcept {
     if(!pthread_main_np()){*error=local_error(DM_DISPATCH_FAILED,"UMP metadata initialization requires OS main thread");return DM_DISPATCH_FAILED;}
@@ -441,21 +649,31 @@ dm_status initialize_metadata(dm_error* error) noexcept {
     if(@available(macOS 15.0,*)){
         @autoreleasepool {
             @try {
+                auto* r=registry();auto* objects=main_objects();
+                if(!r||!objects){*error=local_error(DM_FAILED,"UMP metadata registry unavailable");return DM_FAILED;}
+                CFRunLoopSourceContext context{};context.info=r;context.perform=metadata_perform;
+                auto* loop=CFRunLoopGetMain();auto* source=CFRunLoopSourceCreate(nullptr,100,&context);
+                if(!loop||!source){if(source)CFRelease(source);*error=local_error(DM_FAILED,"Create UMP main-thread run-loop source");return DM_FAILED;}
+                CFRetain(loop);CFRunLoopAddSource(loop,source,kCFRunLoopCommonModes);
+                {
+                    std::lock_guard guard(r->mutex);r->meta_source=source;r->meta_loop=loop;
+                    set_meta_pending_locked(*r,true);
+                }
                 auto* center=[NSNotificationCenter defaultCenter];
-                // The center retains process infrastructure observers only.
-                // No context/caller/dispatcher capture or off-main getter.
                 for(NSString* name in @[MIDIUMPEndpointWasAddedNotification,MIDIUMPEndpointWasRemovedNotification,
                     MIDIUMPEndpointWasUpdatedNotification,MIDIUMPFunctionBlockWasUpdatedNotification]){
                     if(![center addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification* n){metadata_notice(n);}]) {
                         *error=local_error(DM_FAILED,"register CoreMIDI UMP metadata observer");return DM_FAILED;
                     }
                 }
-                Metadata first{};
-                if(!copy_cache(first,*error))return DM_HISTORY;
-                auto* r=registry();if(!r){*error=local_error(DM_FAILED,"UMP metadata registry unavailable");return DM_FAILED;}
-                std::lock_guard lock(r->mutex);
-                if(!r->metadata_valid){*error=r->metadata_error;return DM_HISTORY;}
-                r->metadata=first;
+                // Initial copy uses the same journal protocol; no recursive
+                // run loop and no manager access on the private worker.
+                drain_metadata(*r,true);
+                std::lock_guard guard(r->mutex);
+                if(!r->metadata_valid||r->metadata_pending){
+                    *error=r->metadata_error.domain?r->metadata_error:local_error(DM_HISTORY,"UMP initial cache reconciliation pending");
+                    return DM_HISTORY;
+                }
                 return DM_OK;
             } @catch(NSException* exception) {(void)exception;
                 *error=local_error(DM_FAILED,"initialize CoreMIDI UMP metadata observer");return DM_FAILED;
@@ -499,6 +717,7 @@ bool scan(Candidates& out,dm_error& e) noexcept {
     {
         auto* r=registry();if(!r){e=local_error(DM_FAILED,"CoreMIDI registry unavailable");return false;}
         std::lock_guard lock(r->mutex);
+        if(r->metadata_pending){e=local_error(DM_HISTORY,"CoreMIDI main-thread metadata reconciliation pending");return false;}
         if(!r->metadata_valid){e=r->metadata_error;return false;}
         metadata=r->metadata;
     }
@@ -566,6 +785,7 @@ dm_status reconcile_using(Core& c,bool explicit_refresh,dm_error* e,Scan&& read_
         {
             std::lock_guard lock(c.mutex);
             if(c.stopped)return DM_CLOSED;
+            if(c.metadata_pending){*e=local_error(DM_HISTORY,"CoreMIDI main-thread metadata reconciliation pending");return DM_HISTORY;}
             if(c.observer_failed){*e=c.history_error;return DM_HISTORY;}
             if(!c.valid&&!c.initial&&!explicit_refresh){c.dirty=false;c.notices.clear();*e=c.history_error;return DM_HISTORY;}
             epoch=c.ingress;
@@ -575,6 +795,7 @@ dm_status reconcile_using(Core& c,bool explicit_refresh,dm_error* e,Scan&& read_
         bool success=read_inventory(next,failure);
         std::lock_guard lock(c.mutex);
         if(c.stopped)return DM_CLOSED;
+        if(c.metadata_pending){*e=local_error(DM_HISTORY,"CoreMIDI main-thread metadata reconciliation pending");return DM_HISTORY;}
         if(c.ingress!=epoch)continue;
         if(!success){
             invalidate(c,DM_HISTORY_LOST,failure);c.dirty=false;c.notices.clear();*e=failure;return DM_HISTORY;
@@ -751,7 +972,7 @@ void service_contexts() noexcept {
     // Registration and physical reclamation are serialized on this worker.
     for(auto* ctx:list)if(ctx){
         auto& c=*ctx->core;bool dirty=false;
-        {std::lock_guard lock(c.mutex);dirty=c.dirty&&!c.stopped;}
+        {std::lock_guard lock(c.mutex);dirty=c.dirty&&!c.stopped&&!c.metadata_pending;}
         if(dirty){dm_error error{};(void)reconcile(c,false,&error);}
         reclaim(*ctx);open_pending(*ctx);reclaim(*ctx);
     }
@@ -896,7 +1117,11 @@ dm_status DM_CALL snapshot(dm_context* ctx,dm_snapshot* out,dm_endpoint* endpoin
     auto& c=*ctx->core;std::lock_guard lock(c.mutex);
     if(c.stopped)return DM_CLOSED;
     *out={c.revision,0,c.valid&&!c.dirty?1u:0u};
-    if(!out->valid){*e=c.history_error.domain?c.history_error:local_error(DM_HISTORY,"CoreMIDI reconciliation pending");return DM_OK;}
+    if(!out->valid){
+        *e=c.history_error.domain?c.history_error:local_error(DM_HISTORY,c.metadata_pending?
+            "CoreMIDI main-thread metadata reconciliation pending":"CoreMIDI reconciliation pending");
+        return DM_OK;
+    }
     for(auto& o:c.observed)if(o.key){if(out->count==cap)return DM_CAPACITY;endpoints[out->count++]=o.info;}
     return DM_OK;
 }
@@ -930,6 +1155,7 @@ dm_status DM_CALL publish(dm_context* ctx,uint64_t gen,dm_error* e) noexcept {
         if(r->terminal.reason==DM_ROUTE_FAILURE)return e->domain==DM_DOMAIN_ABI&&e->code==DM_CAPACITY?DM_CAPACITY:DM_FAILED;
         return r->terminal.reason==DM_HISTORY_LOST||r->terminal.reason==DM_BACKEND_FAILURE?DM_HISTORY:DM_STALE;
     }
+    if(c.metadata_pending){*e=local_error(DM_HISTORY,"CoreMIDI main-thread metadata reconciliation pending");return DM_HISTORY;}
     if(c.dirty||r->pending)return DM_PENDING;
     if(!can_publish(c,*r))return DM_STALE;
     r->published=true;signal(c);return DM_OK;

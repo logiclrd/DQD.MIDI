@@ -239,6 +239,60 @@ internal static class Program
             Console.WriteLine($"history cycle {cycle+1}/12 exact authoritative removal");
         }
     }
+    private static void OwnershipSuite(Peer peer)
+    {
+        using var survivor=Context();
+        var pair=peer.Add(0);
+        using var independent=survivor.OpenInput(Get(survivor,MidiDirection.Input,pair.Source),3);
+        for(int cycle=0;cycle<12;cycle++){
+            using var c=Context();
+            var source=Get(c,MidiDirection.Input,pair.Source);
+            var dest=Get(c,MidiDirection.Output,pair.Dest);
+            var input=c.OpenInput(source,3);
+            var output=c.OpenOutput(dest,3);
+            using var start=new Barrier(3);
+            using var stop=new CancellationTokenSource();
+            var reader=Task.Run(()=>{
+                start.SignalAndWait(Timeout);
+                while(!stop.IsCancellationRequested){
+                    var value=input.TryRead();
+                    if(value is {} got)Check(got.Generation==input.Generation,"concurrent read generation");
+                    if(input.Terminal!=null)break;
+                    Thread.Yield();
+                }
+            });
+            var sender=Task.Run(()=>{
+                start.SignalAndWait(Timeout);
+                for(int i=0;i<64&&!stop.IsCancellationRequested;i++){
+                    try{output.Send(new(0xc0,42));}
+                    catch(MidiTransportException e) when(e.Failure==MidiFailure.Closed){break;}
+                    Thread.Yield();
+                }
+            });
+            Check(start.SignalAndWait(Timeout),"concurrent read/send/close barrier");
+            peer.Emit(0,Word(3,[0x90,60,1]));
+            // Dispose overlaps ongoing reader/sender/provider delivery. The
+            // independent same-source generation remains valid throughout.
+            if(cycle%2==0){
+                input.Dispose();output.Dispose();c.Dispose();
+            }else c.Dispose();
+            stop.Cancel();
+            Check(Task.WaitAll(new[]{reader,sender},Timeout),"read/send finished after actual disposal");
+            Check(input.TryRead()==null&&input.Terminal?.Reason is TerminalReason.Closed or TerminalReason.ContextDisposed,"old input terminal after disposal");
+            Check(output.Terminal?.Reason is TerminalReason.Closed or TerminalReason.ContextDisposed,"old output terminal after disposal");
+            Throws<MidiTransportException>(()=>output.Send(new(0xc0,42)));
+            Check(independent.Terminal==null&&Read(independent).Message==new MidiMessage(0x90,60,1),"independent generation survived concurrent disposal");
+            _=peer.Drain();
+            using var canceled=new CancellationTokenSource();canceled.Cancel();
+            using var fresh=Context();
+            var selected=Get(fresh,MidiDirection.Input,pair.Source);
+            Throws<OperationCanceledException>(()=>fresh.OpenInput(selected,3,canceled.Token));
+            using var postCancel=fresh.OpenInput(selected,3);
+            Check(postCancel.Terminal==null,"canceled open leaves no resource reservation");
+        }
+        peer.Command("drop 0");Removed(survivor,pair.Source,pair.Dest);
+        Console.WriteLine("B3-T6/T7 actual read/send/close/context-disposal overlap and canceled opens");
+    }
     private static void MetadataSuite(Peer peer)
     {
         if(!OperatingSystem.IsMacOSVersionAtLeast(15)){
@@ -263,7 +317,31 @@ internal static class Program
         var other=peer.Add(0);
         using var unrelated=c.OpenOutput(Get(c,MidiDirection.Output,other.Dest),3);
         DrainChanges(c);
-        peer.Command("disable-meta");
+        // Deliberately hold actual main temporarily while the independent
+        // peer changes metadata. On a provider that posts on another thread,
+        // the ingress barrier must be visible without pumping or deadlock.
+        OnMain(()=>{
+            peer.Command("disable-meta");
+            var until=Stopwatch.StartNew();
+            bool pending=false;
+            while(until.Elapsed<TimeSpan.FromMilliseconds(750)){
+                var snapshot=c.GetInventory();
+                if(!snapshot.IsAuthoritative&&snapshot.Diagnostic?.Message.Contains("metadata reconciliation pending",StringComparison.Ordinal)==true){
+                    pending=true;break;
+                }
+                Thread.Sleep(1);
+            }
+            if(pending){
+                Check(!c.GetInventory().IsAuthoritative,"off-main metadata pending without a nested pump");
+                Throws<MidiTransportException>(()=>route.Send(new(0xc0,42)));
+                Throws<MidiTransportException>(()=>c.Refresh());
+                Throws<MidiTransportException>(()=>c.OpenOutput(output!,3));
+                var attempt=MidiContext.TryCreate();
+                if(attempt.Context is {} unexpected){unexpected.Dispose();throw new Exception("Context creation crossed pending metadata barrier");}
+                Check(attempt.Error?.Failure==MidiFailure.HistoryLost,"pending main-thread creation fails promptly");
+                Console.WriteLine("B3-T3/T9 actual off-main notification barrier while OS main paused");
+            }else Console.WriteLine("Provider did not deliver a pending metadata notice within paused-main interval; controlled ingress test covers this boundary.");
+        });
         Until(()=>route.Terminal!=null&&Find(c,MidiDirection.Output,dest)?.GetGroupSupport(3)==GroupSupport.Unsupported,"metadata disable ingress");
         Check(route.Terminal?.Reason==TerminalReason.GroupLost,"group loss terminal before topology drain");
         Throws<MidiTransportException>(()=>route.Send(new(0xc0,42)));
@@ -370,6 +448,7 @@ internal static class Program
                         case "offline":OfflineSuite(peer);break;
                         case "metadata":MetadataSuite(peer);break;
                         case "history":HistorySuite(peer);break;
+                        case "ownership":OwnershipSuite(peer);break;
                         default:throw new ArgumentException("Unknown test mode.");
                     }
                 }

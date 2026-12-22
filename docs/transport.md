@@ -44,8 +44,15 @@ verify ongoing native main-loop service. On genuinely older macOS the
 optional manager is absent; support not otherwise established is unknown
 and no dispatcher is required. The private CoreMIDI worker remains
 independent; normal synchronous transport calls do not post or pump main.
-Recovery after metadata history loss requires a trustworthy native mirror,
-then an explicit context Refresh.
+CoreMIDI can post metadata notifications outside the OS main thread.
+The backend immediately fences affected selections (or temporarily gates
+admission if the callback identity is not yet associated), then services a
+bounded native notification inbox on the actual main loop. While such
+reconciliation is pending, the existing nonauthoritative inventory and
+reconciliation-pending failures apply; synchronous Create, Refresh and Open
+do not block on an action waiting for the calling main thread. After genuine
+metadata history loss, recovery requires a trustworthy native mirror, then
+an explicit context Refresh.
 On Linux and Windows process preparation is a no-op with respect to native
 infrastructure; ordinary context creation needs no preparation. ABI/load
 preflight may still fail. Use matching native/managed versions; independent
