@@ -12,9 +12,39 @@ The project intentionally cannot pack until production assets exist. The
 test-only native table advertises a test flag; public initialization refuses
 it. No native call is made merely by loading the assembly.
 
+## Process preparation
+
+Call `MidiContext.TryInitializeProcess()` at application startup before
+independent CoreMIDI use by any component in the process. On macOS this
+affirms that DQD.MIDI owns first and exclusive CoreMIDI use for the process
+lifetime. This includes dependencies; it does not prohibit other processes,
+system services or hardware using CoreMIDI. Mixed same-process use is not
+supported, including configurations that happened to work in experiments.
+The library cannot verify the affirmation; misuse may yield undetectably stale
+native observations. Success does not establish context availability.
+Preparation is explicit and idempotent, with no lease or context to dispose.
+The native macOS anchor persists across zero contexts until process exit.
+`TryCreate()` without successful preparation on macOS fails with
+`MidiFailure.ProcessInitializationRequired` (not a test for prior use).
+Each context must independently establish trustworthy history.
+On Linux and Windows process preparation is a no-op with respect to native
+infrastructure; ordinary context creation needs no preparation. ABI/load
+preflight may still fail. Use matching native/managed versions; independent
+native images/versions in one process are not guaranteed to cooperate.
+
+Future Heresy integration must verify its actual initialization order, including
+dependencies, and explicitly prepare before independent CoreMIDI access.
+
 ## Consumer example
 
     using DQD.MIDI;
+    // At application startup: on macOS affirm first/exclusive CoreMIDI use.
+    var preparation = MidiContext.TryInitializeProcess();
+    if (!preparation.IsInitialized)
+    {
+        // Optional feature: inspect preparation.Error?.Diagnostic.
+        return;
+    }
     var result = MidiContext.TryCreate();
     if (result.Context is not { } midi)
     {

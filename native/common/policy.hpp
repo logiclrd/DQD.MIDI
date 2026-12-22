@@ -16,9 +16,11 @@
 static_assert(sizeof(void*) == 8);
 static_assert(sizeof(dm_endpoint) == 1184 && sizeof(dm_change) == 1200);
 static_assert(sizeof(dm_message) == 32 && sizeof(dm_error) == 528 && sizeof(dm_terminal) == 536);
-static_assert(sizeof(dm_snapshot) == 16 && sizeof(dm_api) == 168);
+static_assert(sizeof(dm_snapshot) == 16 && sizeof(dm_api) == 176);
 
 namespace dm_policy {
+// Windows/Linux do not acquire any infrastructure during process preparation.
+inline dm_status DM_CALL initialize_process_noop(dm_error*) noexcept {return DM_OK;}
 template<class T, unsigned N> struct Ring {
     std::array<T,N> data{};
     unsigned head=0, count=0;

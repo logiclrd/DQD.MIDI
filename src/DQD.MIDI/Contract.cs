@@ -6,7 +6,7 @@ public enum MidiDirection { Input, Output }
 public enum GroupSupport { Unknown, Unsupported, Supported }
 public enum TerminalReason { Closed = 1, EndpointLost, GroupLost, RouteFailure, HistoryLost, Overload, ContextDisposed, BackendFailure }
 public enum TopologyChangeKind { Upsert = 1, Removed, Invalidated, Recovered }
-public enum MidiFailure { Unavailable, Incompatible, Stale, Unsupported, NativeFailure, Capacity, Closed, HistoryLost }
+public enum MidiFailure { Unavailable, Incompatible, Stale, Unsupported, NativeFailure, Capacity, Closed, HistoryLost, ProcessInitializationRequired }
 
 public sealed record MidiDiagnostic(string Operation, uint NativeDomain, long NativeCode, string Message);
 public sealed class MidiTransportException(MidiFailure failure, MidiDiagnostic diagnostic) : Exception(diagnostic.Message)
@@ -17,6 +17,11 @@ public sealed class MidiTransportException(MidiFailure failure, MidiDiagnostic d
 public sealed record MidiAvailability(MidiContext? Context, MidiTransportException? Error)
 {
     public bool IsAvailable => Context is not null;
+}
+/// <summary>Process preparation result, with no caller-owned lease or context.</summary>
+public sealed record MidiProcessInitialization(MidiTransportException? Error)
+{
+    public bool IsInitialized => Error is null;
 }
 public sealed record MidiTerminal(TerminalReason Reason, MidiDiagnostic? Diagnostic);
 public sealed record MidiInventory(ulong Revision, bool IsAuthoritative, ImmutableArray<MidiEndpoint> Endpoints)

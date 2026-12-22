@@ -90,6 +90,10 @@ internal static class Program
         Assembly.Load("DQD.MIDI");
         Check(GetModuleHandle("DQD.MIDI.Native.dll")==0,"assembly load does not load native DLL");
         Check(Apartment()==before,"assembly load leaves caller apartment unchanged");
+        ApartmentSmoke(false);ApartmentSmoke(true); // no process preparation required
+        var beforePreparation=Apartment();
+        for(int i=0;i<10;i++)Check(MidiContext.TryInitializeProcess().IsInitialized,"no-op process preparation");
+        Check(Apartment()==beforePreparation,"preparation leaves caller apartment unchanged");
         ApartmentSmoke(false);ApartmentSmoke(true);
         Check(GetModuleHandle("DQD.MIDI.Native.dll")!=0,"pinned image remains loaded after contexts dispose");
         Report("B2-T1","actual unpackaged neutral native activation, both watchers, two caller conditions, recreate");

@@ -663,7 +663,7 @@ extern "C" DM_EXPORT dm_status DM_CALL dqd_midi_get_api(uint32_t version,uint32_
 #else
     constexpr uint32_t flags=0;
 #endif
-    *result={DM_VERSION,sizeof(dm_api),flags,0,frequency,timestamp,create,shutdown,destroy,activity,wake,wait,
+    *result={DM_VERSION,sizeof(dm_api),flags,0,frequency,timestamp,initialize_process_noop,create,shutdown,destroy,activity,wake,wait,
         snapshot,refresh,get_change,begin,publish,cancel,send,read,terminal,close_route,release};
     return DM_OK;
 }

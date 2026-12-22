@@ -16,6 +16,56 @@ public sealed unsafe class MidiContext : IDisposable
     private MidiContext(Native.Api api, nint pointer) { this.api = api; handle = new(pointer, api); }
     internal nint TestPointer => Pointer;
 
+    /// <summary>Prepare MIDI process infrastructure. Required before TryCreate on macOS;
+    /// no-op with respect to native infrastructure on Windows and Linux.</summary>
+    /// <remarks>On macOS the caller affirms that DQD.MIDI is the first and exclusive
+    /// CoreMIDI integration in the process, including dependencies, for its lifetime.
+    /// Success does not verify this assertion or guarantee future context availability.
+    /// The native anchor persists until process exit; there is no disposal or lease.
+    /// Independent duplicate native images or versions need not cooperate.</remarks>
+    public static MidiProcessInitialization TryInitializeProcess() => InitializeProcess(false);
+    internal static MidiProcessInitialization InitializeProcessForTest() => InitializeProcess(true);
+
+    private static MidiProcessInitialization InitializeProcess(bool allowTest)
+    {
+        try
+        {
+            var api = Negotiate(allowTest);
+            Native.Error error = default;
+            var status = api.InitializeProcess(&error);
+            if (status != Native.Status.Ok) throw Native.Failure("initialize process", status, error);
+            return new(null);
+        }
+        catch (MidiTransportException e) { return new(e); }
+        catch (Exception e) when (IsLoadFailure(e)) { return new(LoadFailure(e)); }
+    }
+
+    private static bool IsLoadFailure(Exception e) =>
+        e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or PlatformNotSupportedException;
+    private static MidiTransportException LoadFailure(Exception e) =>
+        new(MidiFailure.Unavailable, new("load native backend", 0, e.HResult, e.Message));
+
+    private static Native.Api Negotiate(bool allowTest)
+    {
+        Native.Api api = default;
+        var status = Native.GetApi(Native.Version, (uint)sizeof(Native.Api), &api);
+        if (status != Native.Status.Ok || api.Version != Native.Version || api.Size != sizeof(Native.Api) ||
+            !api.Complete || api.Reserved != 0 || (api.Flags & ~1u) != 0)
+            throw Native.Failure("ABI negotiation", Native.Status.Incompatible);
+        if ((api.Flags & 1) != 0 && !allowTest)
+            throw new MidiTransportException(MidiFailure.Unavailable, new("initialization", 0, 0, "Test-only backend."));
+        if (api.Frequency() != Stopwatch.Frequency) throw Native.Failure("clock frequency", Native.Status.Incompatible);
+        for (int i = 0; i < 8; i++)
+        {
+            long before = Stopwatch.GetTimestamp(), sample = api.Timestamp(), after = Stopwatch.GetTimestamp();
+            if (sample < before || sample > after) throw Native.Failure("clock domain", Native.Status.Incompatible);
+        }
+        return api;
+    }
+
+    /// <summary>Create an independent context with reconciled native history.
+    /// On macOS returns ProcessInitializationRequired before explicit successful
+    /// process preparation; never implicitly activates CoreMIDI.</summary>
     public static MidiAvailability TryCreate() => Create(false);
     internal static MidiAvailability CreateForTest() => Create(true);
     private static MidiAvailability Create(bool allowTest)
@@ -24,21 +74,10 @@ public sealed unsafe class MidiContext : IDisposable
         MidiContext? context = null;
         try
         {
-            var status = Native.GetApi(1, (uint)sizeof(Native.Api), &api);
-            if (status != Native.Status.Ok || api.Version != 1 || api.Size != sizeof(Native.Api) ||
-                !api.Complete || (api.Flags & ~1u) != 0)
-                throw Native.Failure("ABI negotiation", Native.Status.Incompatible);
-            if ((api.Flags & 1) != 0 && !allowTest)
-                throw new MidiTransportException(MidiFailure.Unavailable, new("initialization", 0, 0, "Test-only backend."));
-            if (api.Frequency() != Stopwatch.Frequency) throw Native.Failure("clock frequency", Native.Status.Incompatible);
-            for (int i = 0; i < 8; i++)
-            {
-                long before = Stopwatch.GetTimestamp(), sample = api.Timestamp(), after = Stopwatch.GetTimestamp();
-                if (sample < before || sample > after) throw Native.Failure("clock domain", Native.Status.Incompatible);
-            }
+            api = Negotiate(allowTest);
             Native.Error error = default;
             nint pointer = 0;
-            status = api.Create(&pointer, &error);
+            var status = api.Create(&pointer, &error);
             if (status != Native.Status.Ok) throw Native.Failure("initialize", status, error);
             if (pointer == 0) throw Native.Failure("initialize", Native.Status.Failed);
             try { context = new(api, pointer); }
@@ -50,10 +89,10 @@ public sealed unsafe class MidiContext : IDisposable
             return new(context, null);
         }
         catch (MidiTransportException e) { context?.Dispose(); return new(null, e); }
-        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or PlatformNotSupportedException)
+        catch (Exception e) when (IsLoadFailure(e))
         {
             context?.Dispose();
-            return new(null, new(MidiFailure.Unavailable, new("load native backend", 0, e.HResult, e.Message)));
+            return new(null, LoadFailure(e));
         }
         catch { context?.Dispose(); throw; }
     }

@@ -1,4 +1,4 @@
-# Private DQD.MIDI ABI v1 (C1)
+# Private DQD.MIDI ABI v2 (B3)
 
 Canonical header: [dqd_midi.h](../native/include/dqd_midi.h).
 Matched private releases, not third-party plugin ABI. One logical name;
@@ -14,7 +14,7 @@ precise missing dependency.
 Natural alignment, no compiler-dependent enum/bool fields or platform
 structs. Signed 64-bit ticks/codes, unsigned fixed-width counts, tokens,
 masks and flags; pointer size 8 on all six target RIDs. C-compatible layout:
-table 168, endpoint 1184, change 1200, message 32, error 528, terminal 536,
+table 176, endpoint 1184, change 1200, message 32, error 528, terminal 536,
 snapshot 16 bytes. For nonauthoritative snapshot, the existing caller-owned
 error out-buffer carries the observation failure even when status is OK.
 Native static assertions and managed sizeof tests.
@@ -32,6 +32,14 @@ allocation exceptions in create.
 
 ## Ownership and implementation requirements
 
+- ABI v2 adds required initialize_process(error) before create. No logical
+  handle is returned. macOS establishes one process-resident anchor only on
+  explicit successful preparation; create before completion returns
+  DM_INITIALIZATION_REQUIRED without activating CoreMIDI. Native state is
+  authoritative across managed load contexts using the same native image.
+  Independent duplicate native images/versions need not cooperate.
+  Windows/Linux preparation performs no infrastructure activation, and create
+  does not require it. ABI v1 is deliberately rejected, not reinterpreted.
 - create returns reconciled context (subscription before snapshot) or no
   handle on failure; reclaim partially initialized resources first.
   snapshot copies current observation/revision atomically to caller storage.
@@ -144,9 +152,11 @@ and six-RID builds B1–B3/Q1 qualification.
   parent/eligibility/removal/group ambiguity at ingress. Per-generation
   input block owns capture state and ignores old inactive generation even
   if block invocation outlives close. Teardown outside callback guard.
-  No native disposal quiescence assumption. B3 qualifies prior external
-  first-client ownership, notification/run-loop compatibility, module pinning
-  and idle overhead. Fail availability/history if trustworthy observation
+  No native disposal quiescence assumption. The host must explicitly prepare
+  the process before any independent same-process CoreMIDI use, and must
+  use only DQD.MIDI for CoreMIDI thereafter. Prior external ownership is
+  unsupported, not mechanically detectable; mixed-use tests are characterization.
+  B3 qualifies supported library-first history, module pinning and idle overhead. Fail availability/history if trustworthy observation
   cannot be established, no UI pump/polling workaround. Anchor macOS-only;
   Linux/Windows may fully unwind.
 

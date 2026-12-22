@@ -201,7 +201,9 @@ int main(int argc,char** argv) {
         const bool after_add=anchor.trace->wait(source,destination,kMIDIMsgObjectAdded);
         const bool after_remove=anchor.trace->wait(source,destination,kMIDIMsgObjectRemoved);
         std::printf("GATE failed before external pump; delayed-add=%d delayed-remove=%d\n",int(after_add),int(after_remove));
-        return 78;
+        // Exit 78 is reserved for a fully qualified delayed-delivery
+        // characterization; any incomplete/invalid resumed trace fails.
+        return after_add&&after_remove?78:1;
     }
     std::printf("GATE scenario=%s add=%d remove=%d\n",argv[1],int(add),int(remove));
     return add&&remove?0:1;

@@ -117,7 +117,13 @@ internal static class Program
             peer?.Dispose();
             Console.WriteLine($"Availability error: {available.Error?.Failure}; {available.Error?.Diagnostic}; independent peer={peerRc}");
             Check(peerRc<0&&available.Error?.Diagnostic is { NativeDomain:7, NativeCode:<0, Operation:"initialize" },"actual native unavailability, not loader/empty/inventory error");
-            Check(SeqFds()==fdBefore,"partial init did not leak");Report("B1-T1","native load and actual unavailability");
+            Check(SeqFds()==fdBefore,"partial init did not leak");
+            for(int i=0;i<10;i++)Check(MidiContext.TryInitializeProcess().IsInitialized&&SeqFds()==fdBefore,"no-op preparation");
+            var afterPreparation=MidiContext.TryCreate();
+            using(afterPreparation.Context)
+                Check(!afterPreparation.IsAvailable&&afterPreparation.Error?.Diagnostic is { NativeDomain:7, NativeCode:<0, Operation:"initialize" },"same service-unavailable result after prep");
+            Check(SeqFds()==fdBefore,"prep/unavailable create did not leak");
+            Report("B1-T1","native load and actual unavailability");
             Console.WriteLine("NATIVE I/O NOT EXECUTED (exit 77)");return 77;
         }
         using(peer!)
@@ -377,6 +383,9 @@ internal static class Program
             Console.WriteLine("Additional controlled barriers and FIFO tests run in separate fault variant; physical and actual UMP-provider tests UNEXERCISED.");
         }
         Until(()=>SeqFds()==fdBefore,"all sequencer descriptors released");
+        int threadsAtPreparation=Threads();
+        for(int i=0;i<10;i++)Check(MidiContext.TryInitializeProcess().IsInitialized&&SeqFds()==fdBefore,"no-op preparation");
+        Console.WriteLine($"Process preparation: seq-fds={SeqFds()}, process threads before/after={threadsAtPreparation}/{Threads()}");
         using(var last=Context())Check(last.GetInventory().IsAuthoritative,"context recreation");
         Until(()=>SeqFds()==fdBefore,"recreated context released");
         Console.WriteLine($"B1 public production suite completed: {assertions} assertions; seq-fds before/after={fdBefore}/{SeqFds()}; threads before/after={threadsBefore}/{Threads()}");

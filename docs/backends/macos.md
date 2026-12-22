@@ -1,7 +1,34 @@
-# macOS CoreMIDI backend — B3 prerequisite checkpoint (blocked)
+# macOS CoreMIDI backend — B3 history and host contract
 
-No production dylib is implemented or available at this checkpoint. This is
-not P3 requalification or ordinary managed public-API qualification.
+The following historical checkpoint is not P3 requalification or ordinary
+managed public-API qualification. The prior external first-client compatibility
+gate was genuinely failed; the subsequent Arc Direction decision narrows the
+supported host contract, not the historical result.
+
+## Supported host process contract (ratified continuation)
+
+On macOS, the application must explicitly call
+`MidiContext.TryInitializeProcess()` before any other same-process integration
+initializes or independently uses CoreMIDI. After preparation, use DQD.MIDI
+exclusively in that process for its lifetime, including dependencies.
+Other processes, system services, drivers and hardware are unaffected.
+The library cannot verify that the application has honored this contract;
+violations may yield undetectably stale observations. Mixed use is unsupported
+even when a separately serviced prior owner happens to work. Successful
+preparation means the library established its own anchor, not that its caller
+honored the contract or that future context/endpoint availability is guaranteed.
+Ordinary `TryCreate()` is required to reject an unprepared process distinctly,
+without activation. Windows/Linux retain ordinary no-preparation creation.
+See [transport contract](../transport.md) and [private ABI](../native-abi.md).
+
+The continuing native first-client test preserves the three isolated
+scenarios and resumed-loop control. Library-first is required to deliver
+actual history. The formerly blocking unserviced external-first scenario is
+characterization: exit 78 now requires successful resumed-loop delivery of
+both exact Add and Remove pairs; missing/invalid resumed evidence fails.
+A future OS may deliver notifications even before servicing that loop
+(exit 0); this does not broaden the supported contract. The serviced prior
+owner remains a positive control.
 
 ## Prior-first-client compatibility gate
 
@@ -39,7 +66,7 @@ disposal, even when the observer received **no** detailed notifications.
 No trace overflow or malformed notification was reported. Exact refs:
 ARM64 4931626/4931627; Intel 17186858/17186859 in the unserviced scenario.
 This is a deliberately blocked architectural gate, not a flaky test or
-unavailable provider. The workflow fails when any scenario fails, including
+unavailable provider. The historical workflow failed when any scenario failed, including
 exit 78 (prior external initialization incompatibility). The detailed
 notifications arrived promptly when the external loop started; hence even
 the apparent authoritative empty/final snapshot would conceal the transient
@@ -111,8 +138,9 @@ for mode in ('library-first', 'external-serviced', 'external-unserviced'):
         print(mode, 'timeout')
 PY
 ```
-Expected current evidence: 0, 0, 78; exit 78 represents the unresolved
-architectural gate, not a pass. Status 77 means infrastructure unavailable;
+Historical evidence: 0, 0, 78; exit 78 represented the failed
+architectural gate on the original checkpoint. In the continuation it is an
+explicitly excluded-host characterization only when resumed-loop delivery passes. Status 77 means infrastructure unavailable;
 other nonzero values or timeout require investigation.
 
 Portable codec:

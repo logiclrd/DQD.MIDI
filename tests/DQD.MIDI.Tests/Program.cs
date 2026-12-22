@@ -24,6 +24,21 @@ internal static class Program
     private static void T1()
     {
         Check(!MidiContext.TryCreate().IsAvailable,"fake advertised as production");
+        Check(!MidiContext.TryInitializeProcess().IsInitialized,"test-only prep rejected");
+        for(int i=0;i<10;i++)
+            Check(MidiContext.InitializeProcessForTest().IsInitialized&&Fixture.dm_test_contexts()==0);
+        Fixture.dm_test_mode(128);
+        Check(MidiContext.InitializeProcessForTest().Error is { Failure:MidiFailure.NativeFailure,
+            Diagnostic: { NativeCode:8, Operation:"initialize process" } });
+        Fixture.dm_test_mode(256);
+        Check(MidiContext.CreateForTest().Error is { Failure:MidiFailure.ProcessInitializationRequired,
+            Diagnostic: { NativeCode:9, Operation:"initialize" } });
+        foreach(uint flag in new uint[]{1,2,4,512,1024,2048,4096})
+        {
+            Fixture.dm_test_mode(flag);
+            Check(MidiContext.InitializeProcessForTest().Error?.Failure==MidiFailure.Incompatible);
+            Check(MidiContext.CreateForTest().Error?.Failure==MidiFailure.Incompatible);
+        }
         foreach(uint flag in new uint[]{1,2,4,8,16})
         {
             Fixture.dm_test_mode(flag);
@@ -246,10 +261,12 @@ internal static class Program
     }
     private static unsafe void T9()
     {
-        Check(sizeof(Native.Endpoint)==1184&&sizeof(Native.Change)==1200&&sizeof(Native.Message)==32&&sizeof(Native.Api)==168);
+        Check(sizeof(Native.Endpoint)==1184&&sizeof(Native.Change)==1200&&sizeof(Native.Message)==32&&sizeof(Native.Api)==176);
         Native.Api api=default;
         Check(Native.GetApi(99,(uint)sizeof(Native.Api),&api)==Native.Status.Incompatible);
-        Check(Native.GetApi(1,(uint)sizeof(Native.Api),&api)==Native.Status.Ok&&api.Complete);
+        Check(Native.GetApi(1,168,&api)==Native.Status.Incompatible&&api.Version==0);
+        Check(Native.GetApi(Native.Version,168,&api)==Native.Status.Incompatible&&api.Version==0);
+        Check(Native.GetApi(Native.Version,(uint)sizeof(Native.Api),&api)==Native.Status.Ok&&api.Complete);
         Check(api.Frequency()==Stopwatch.Frequency);
         for(int i=0;i<1000;i++){long before=Stopwatch.GetTimestamp(),t=api.Timestamp(),after=Stopwatch.GetTimestamp();Check(t>=before&&t<=after);}
         using var c=New();Fixture.Upsert(c,1,MidiDirection.Input,"");Fixture.Upsert(c,2,MidiDirection.Output,new byte[]{0xff,0,0x41});
@@ -266,6 +283,8 @@ internal static class Program
         Console.WriteLine($"{RuntimeInformation.OSDescription}; {RuntimeInformation.ProcessArchitecture}; {RuntimeInformation.FrameworkDescription}; Frequency={Stopwatch.Frequency}");
         if(args.Contains("--unavailable"))
         {
+            var preparation=MidiContext.TryInitializeProcess();
+            if(preparation.IsInitialized||preparation.Error?.Diagnostic.Operation!="load native backend")return 1;
             var availability=MidiContext.TryCreate();
             if(availability.IsAvailable||availability.Error?.Diagnostic.Operation!="load native backend")return 1;
             Console.WriteLine($"Unavailable: PASS ({availability.Error.Diagnostic.Message})");return 0;

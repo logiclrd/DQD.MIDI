@@ -1,4 +1,4 @@
-name: B3 CoreMIDI first-client prerequisite
+name: B3 CoreMIDI first-client history and characterization
 on:
   pull_request:
     paths:
@@ -43,6 +43,10 @@ jobs:
                   results[mode] = 124
               print(f'PROCESS {mode} exit={results[mode]}', flush=True)
           print('B3 prerequisite results:', results, flush=True)
-          if any(rc != 0 for rc in results.values()):
+          if results['library-first'] != 0 or results['external-serviced'] != 0 or results['external-unserviced'] not in (0, 78):
               raise SystemExit(1)
+          if results['external-unserviced'] == 78:
+              print('CHARACTERIZATION: delayed notifications recovered after servicing prior owner; mixed use unsupported.')
+          else:
+              print('CHARACTERIZATION: no historical delay reproduced; mixed use remains unsupported.')
           PY
