@@ -350,7 +350,15 @@ bool scan(Candidates& out,dm_error& e) noexcept {
                 if(!ref){e=local_error(DM_HISTORY,"CoreMIDI enumeration returned zero ref");return false;}
                 Candidate item{};item.physical.key=ref;item.physical.info.direction=dir;
                 auto rc=MIDIEndpointGetEntity(ref,&item.entity);
-                if(rc){e=os_error(rc,"MIDIEndpointGetEntity");return false;}
+                if(rc){
+                    // Virtual endpoints may have no owning entity. Validate
+                    // the exact enumerated object independently; a vanished
+                    // ref is not evidence of a legitimate parentless endpoint.
+                    if(rc!=kMIDIObjectNotFound||item.entity){e=os_error(rc,"MIDIEndpointGetEntity");return false;}
+                    SInt32 uid=0;
+                    auto probe=MIDIObjectGetIntegerProperty(ref,kMIDIPropertyUniqueID,&uid);
+                    if(probe){e=os_error(probe,"Validate parentless CoreMIDI endpoint");return false;}
+                }
                 if(item.entity){
                     rc=MIDIEntityGetDevice(item.entity,&item.device);
                     if(rc){e=os_error(rc,"MIDIEntityGetDevice");return false;}

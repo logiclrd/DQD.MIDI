@@ -90,7 +90,8 @@ extern "C" DM_EXPORT int cross_process_history(const void* image) {
                 for(ItemCount i=0;i<count;++i){
                     auto ref=input?MIDIGetSource(i):MIDIGetDestination(i);SInt32 uid=0;
                     auto rc=MIDIObjectGetIntegerProperty(ref,kMIDIPropertyUniqueID,&uid);
-                    std::cout<<"SNAP ref="<<ref<<" uid="<<uid<<" rc="<<rc<<" input="<<input<<std::endl;
+                    MIDIEntityRef entity=0;auto parent=MIDIEndpointGetEntity(ref,&entity);
+                    std::cout<<"SNAP ref="<<ref<<" uid="<<uid<<" rc="<<rc<<" input="<<input<<" entity="<<entity<<" entityStatus="<<parent<<std::endl;
                 }
             }
         };

@@ -133,8 +133,11 @@ internal static class Program
         }
         var sent=new List<(int Sink,uint Word)>();
         Until(()=>{sent.AddRange(peer.Drain());return sent.Count>=messages.Length*3;},"independent sink trace");
-        var expected=messages.SelectMany(m=>new[]{(0,Word(0,m)),(0,Word(3,m)),(0,Word(15,m))}).ToArray();
-        Check(sent.SequenceEqual(expected),"actual exact send words and sink selection");
+        // Each connection owns its order; independent native ports need
+        // not interleave in the order in which the caller invoked Send.
+        Check(sent.Count==messages.Length*3&&sent.All(x=>x.Sink==0),"actual exact send count and sink selection");
+        foreach(int group in new[]{0,3,15})
+            Check(sent.Where(x=>((x.Word>>24)&15)==group).Select(x=>x.Word).SequenceEqual(messages.Select(m=>Word(group,m))),"actual exact send words per group");
         Check(peer.Drain().Count==0,"no unsolicited traffic");
         Console.WriteLine("B3-T4/T5: actual native group 0/3/15 input and output values/timing");
         peer.Command("rename 0");
@@ -146,6 +149,7 @@ internal static class Program
         Check(g3.Terminal?.Reason==TerminalReason.EndpointLost&&o3.Terminal?.Reason==TerminalReason.EndpointLost,"exact removal terminal cause");
         Check(g3.TryRead()==null&&alternate.Terminal==null,"retired queue suppressed, unrelated source survives");
         Throws<MidiTransportException>(()=>o3.Send(new(0xc0,1)));
+        Until(()=>c.GetInventory().IsAuthoritative&&Find(c,MidiDirection.Input,a.Source)==null,"authoritative exact removal inventory");
         Check(Throws<MidiTransportException>(()=>c.OpenInput(source,3)).Failure==MidiFailure.Stale,"stale selection rejected");
         var replacement=peer.Add(0,true);
         Check(replacement.SourceUid==a.SourceUid&&replacement.DestUid==a.DestUid,"same UID fixture restoration");

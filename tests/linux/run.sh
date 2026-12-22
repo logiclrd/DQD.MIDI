@@ -19,6 +19,7 @@ test "$(nm -D --defined-only "$build/native/libDQD.MIDI.Native.so" | awk '{print
 dotnet build "$root/tests/linux/LinuxConsumer.csproj" -c Release -o "$build/consumer"
 cp "$build/native/libDQD.MIDI.Native.so" "$build/native/libdqd_linux_peer.so" "$build/consumer/"
 # ordinary runtime resolution, no LD_LIBRARY_PATH or resolver required
+timeout 60s dotnet "$build/consumer/LinuxConsumer.dll" --prepare-first
 set +e
 timeout 240s dotnet "$build/consumer/LinuxConsumer.dll"
 public_rc=$?

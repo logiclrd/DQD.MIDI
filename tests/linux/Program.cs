@@ -105,11 +105,22 @@ internal static class Program
         for(int i=0;i<12;i++)messages.Add([0x90,42,5]);
         return messages.ToArray();
     }
-    public static int Main()
+    public static int Main(string[] args)
     {
         Console.WriteLine($"OS={RuntimeInformation.OSDescription}; arch={RuntimeInformation.ProcessArchitecture}; runtime={RuntimeInformation.FrameworkDescription}; Stopwatch={Stopwatch.Frequency}; ALSA={Peer.Version}");
         int fdBefore=SeqFds(),threadsBefore=Threads();
         Check(typeof(MidiContext).Assembly.GetName().Name=="DQD.MIDI"&&SeqFds()==fdBefore,"assembly load does not open sequencer");
+        if(args.Contains("--prepare-first")){
+            for(int i=0;i<20;i++)
+                Check(MidiContext.TryInitializeProcess().IsInitialized&&SeqFds()==fdBefore,"process prep before any context leaves sequencer closed");
+            Console.WriteLine($"Prepare-first only: seq-fds={SeqFds()}, threads before/after={threadsBefore}/{Threads()}");
+            var initialized=MidiContext.TryCreate();
+            if(initialized.Context is {} prepared){
+                using(prepared)Check(prepared.GetInventory().IsAuthoritative,"prepared ordinary context");
+                Until(()=>SeqFds()==fdBefore,"prepared context descriptors released");
+            } else Check(initialized.Error?.Diagnostic is { NativeDomain:7, NativeCode:<0, Operation:"initialize" },"actual native service unavailability after preparation");
+            return 0;
+        }
         var available=MidiContext.TryCreate();
         int peerRc=Peer.TryOpen(out Peer? peer);
         if(!available.IsAvailable)

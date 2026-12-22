@@ -30,6 +30,123 @@ A future OS may deliver notifications even before servicing that loop
 (exit 0); this does not broaden the supported contract. The serviced prior
 owner remains a positive control.
 
+## Implementation in the continuation (qualification in progress)
+
+The matched v2 ABI exposes an explicit process preparation entry. Negotiating
+the table and an unprepared raw context creation perform no CoreMIDI call or
+worker activation. Native preparation is serialized; concurrent creation
+cannot use a partially prepared anchor. One independent Darwin loader
+reference is acquired with `dladdr` and `dlopen` on the actual native image
+before the worker starts. Following any first CoreMIDI activation that
+reference is intentionally never released; no caller-controlled lease exists.
+A private owner thread creates a CFRunLoopSource and the first client; a
+source-perform sentinel establishes run-loop entry before readiness. A
+permanent process anchor is not a logical context, nor is it a proof of
+external-host compliance. Safe pre-activation failure can reclaim the
+unstarted worker/image reference; post-activation failure is fail-closed
+without disposing/recreating the last infrastructure. Source wakeups and
+serialized stack-owned commands, not polling, drive the production worker.
+The retained anchor and guarded optional UMP manager registrations hold no
+disposed logical context registrations, ports, or caller data.
+
+Each logical context has its own CoreMIDI client and common native authority.
+The anchor fans copied notification facts into bounded per-context journals
+under a registry and authority guard; native resource operations and scans
+are performed outside those guards by the worker. Exact directional refs
+are the native keys; UID/name are presentation only. Names are bounded UTF-8
+with CFString scalar conversion; unknown property means absent, other
+property/enum failures fail reconciliation. Parent/device/endpoint eligibility
+notices and observed remove or ambiguous add retire immediately. Detailed
+group updates conservatively retire affected endpoint group epochs; a final
+query cannot reconstruct a group's intermediate disabled/re-enabled history.
+Unexplained setup-only changes, unstable scans, missing lifecycle evidence
+and control overflow fail closed via shared history invalidation/terminal.
+Explicit refresh may establish new tokens after recoverable local history loss,
+not revive old selections. Actual CoreMIDI batching and cross-process history
+are required production qualification, **not yet claimed** by this design.
+
+The backend uses protocol-1 UMP on exact group 0–15 routes, with dedicated
+ports per generation, publication guard and two-/three-byte MIDI values.
+Group addressability is 16-bit independent of support knowledge. The
+optional macOS 15 SDK manager is weak/runtime guarded; association uses exact
+directional refs. Valid nonoverlapping enabled blocks report positive support,
+explicit disabled ranges report unsupported, and the uncovered complement
+remains unknown (cache completeness is not assumed even for static blocks).
+Directions are interpreted relative to the remote function block. Actual
+runtime directional mapping, ambiguous metadata histories, completeness and
+older runtime behaviour remain qualification tasks. Plain protocol-1 transport
+is not evidence of group0-only or full sixteen-group endpoint support.
+
+Per context: at most 64 observations, 64 route slots, 1024 complete messages
+per input, 256 topology records and 256 ingress records. Worker registry
+capacity is 64 simultaneous contexts. Per-process retained input closure
+capacity is 4096, including provider-retained tickets. Each native block
+captures an immutable generation/group and its own ticket holding only a weak
+core reference. A live callback pins the core and uses the shared short guard
+for borrowed event-list access and publication; late inactive tickets cannot
+access a native port or a new generation. No per-message allocation or managed
+callback. MIDIEventPacketNext and type-defined UMP widths preserve framing;
+1024 packets/4096 words cap work per callback. Capture time is UPTIME_RAW
+nanoseconds at block ingress, bracket checked against Stopwatch by managed
+negotiation. Send constructs one immediate type-2 UMP and uses the exact
+stored destination and port; native acceptance does not prove receipt or
+incarnation. No retries or fallback. Port close/disconnect and logical client
+disposal are outside callback locks; image/ticket retention protects against
+late provider callbacks, not assumed native dispose quiescence. A failed port
+disposal is not retried by normal maintenance; context client disposal is
+attempted once, and failure to dispose a logical client fails the process
+closed. Actual uninducible provider cleanup failures, long retention and
+module teardown are not falsely claimed qualified.
+
+### Current qualification ledger
+
+- [50975562480](https://github.com/logiclrd/DQD.MIDI/actions/runs/50975562480)
+  source `ee8872b34b32902be55a77c2179e92f17cfbaf95`: both native macOS
+  architectures passed 52 isolated anchor fixture assertions (concurrent and
+  repeated preparation, one stable client/worker identity, idle source count,
+  loader reference release/reacquisition). This is not a production route test.
+- [50975562476](https://github.com/logiclrd/DQD.MIDI/actions/runs/50975562476):
+  actual library-first and serviced-prior-owner controls passed; the
+  unsupported unserviced case again returned qualified 78 with both delayed
+  pairs after resuming the prior loop on both hosts.
+- [50976428151](https://github.com/logiclrd/DQD.MIDI/actions/runs/50976428151)
+  source `1c64a49b6a367f39e36a552cd19584c56828faa9`: actual Intel/arm64
+  production dylib built warnings-as-errors; Mach-O and @rpath install name,
+  system dependencies and sole bootstrap export verified. 33 production raw
+  ABI assertions on each architecture: v1/size rejection, distinct unprepared
+  create, concurrent successful preparation and three legitimate authoritative
+  empty inventories, explicit loader reference release/reacquisition and
+  context recreation. 52 anchor and 452 portable codec assertions separately
+  passed. No actual incoming/outgoing MIDI or live history established by
+  this smoke.
+- [50977104231](https://github.com/logiclrd/DQD.MIDI/actions/runs/50977104231),
+  source `c59d214afceea9b2cee3749ef96c5233f2450007`: actual ordinary neutral
+  .NET 10.0.16 consumer built on Intel and ARM64, preparation and initial
+  contexts reached the real virtual peer Add. Both then timed out waiting for
+  the exact new source (Intel ref 13070370; ARM64 8048674). The initial
+  timeout printed a pre-wait diagnostic, so it is not evidence of the final
+  snapshot status or absent native notifications. No production I/O passed.
+  Independent cross-process native control and final snapshot/trace diagnostic
+  added for discrimination. This is a new supported-host qualification failure,
+  not the ratified unsupported prior-owner case.
+
+On macOS build and test using:
+
+```sh
+cmake -S native/macos -B build-macos -DCMAKE_BUILD_TYPE=Release
+cmake --build build-macos --config Release
+ctest --test-dir build-macos -C Release --output-on-failure -V
+python3 tests/macos/cross_process.py build-macos/cross_process_loader \
+    build-macos/libcross_process_observer.dylib build-macos/macos_peer
+dotnet build tests/macos/MacConsumer.csproj -c Release -o build-macos/consumer
+cp build-macos/libDQD.MIDI.Native.dylib build-macos/consumer/
+dotnet build-macos/consumer/MacConsumer.dll build-macos/macos_peer
+```
+
+The independent peer is test-only, creates isolated virtual devices in a
+separate process and uses the native word trace as an oracle; no production
+helper process, physical output or unsolicited endpoint self-test.
+
 ## Prior-first-client compatibility gate
 
 B3 requires authoritative notification history without an application pump.
@@ -149,8 +266,7 @@ c++ -std=c++17 -Wall -Wextra -Werror -Inative/include tests/macos/protocol_tests
 /tmp/b3-protocol
 ```
 
-All production B3-T1–T11 coverage remains outstanding, including production
-public factory/I/O, history and group authority, native retention/pinning,
-teardown, and complete six-RID/other-backend qualification. The native
+At the original checkpoint all production B3-T1–T11 coverage remained outstanding.
+See the continuation ledger above for newer, separately classified evidence. The native
 prerequisite experiment qualifies only the specific first-client scenarios,
 not the production API or any universal provider behavior.
