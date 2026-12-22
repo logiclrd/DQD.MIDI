@@ -340,6 +340,46 @@ int main() {
     open_pending_using(physical,ports);ports.on_output={};
     CHECK(route(q,during_output)->terminal.reason==DM_ROUTE_LOST);
     release_failed(during_output);restore();
+    // A notification unrelated to this selection may arrive during native
+    // work. It gates publication, not the lifetime of the exact reservation.
+    auto release_success=[&](uint64_t g){
+        CHECK(publish(&physical,g,&e)==DM_OK);
+        cancel(&physical,g);reclaim_using(physical,ports);
+        CHECK(!route(q,g)&&!ports.live);
+    };
+    auto quiet_input=reserve_open(21,DM_INPUT);
+    unsigned prior_creates=ports.creates,prior_connects=ports.connects;
+    ports.on_input=[&]{ingress({NoticeKind::Label,22,0,kMIDIObjectType_Destination});};
+    open_pending_using(physical,ports);ports.on_input={};
+    CHECK(ports.creates==prior_creates+1&&ports.connects==prior_connects&&ports.live==1);
+    CHECK(route(q,quiet_input)->pending&&!route(q,quiet_input)->terminal.reason);
+    CHECK(publish(&physical,quiet_input,&e)==DM_PENDING);
+    CHECK(reconcile_using(q,false,&e,enumerate)==DM_OK);
+    open_pending_using(physical,ports);
+    CHECK(ports.creates==prior_creates+1&&ports.connects==prior_connects+1);
+    release_success(quiet_input);
+    auto quiet_connect=reserve_open(21,DM_INPUT);
+    ports.on_connect=[&]{ingress({NoticeKind::Label,22,0,kMIDIObjectType_Destination});};
+    open_pending_using(physical,ports);ports.on_connect={};
+    CHECK(!route(q,quiet_connect)->pending&&!route(q,quiet_connect)->terminal.reason&&ports.live==1);
+    CHECK(publish(&physical,quiet_connect,&e)==DM_PENDING);
+    CHECK(reconcile_using(q,false,&e,enumerate)==DM_OK);release_success(quiet_connect);
+    auto quiet_output=reserve_open(22,DM_OUTPUT);
+    ports.on_output=[&]{ingress({NoticeKind::Label,21,0,kMIDIObjectType_Source});};
+    open_pending_using(physical,ports);ports.on_output={};
+    CHECK(!route(q,quiet_output)->pending&&!route(q,quiet_output)->terminal.reason&&ports.live==1);
+    CHECK(publish(&physical,quiet_output,&e)==DM_PENDING);
+    CHECK(reconcile_using(q,false,&e,enumerate)==DM_OK);release_success(quiet_output);
+    // Loss while waiting for reconciliation still retires the unpublished
+    // port and prevents any native connect for its stale exact ref.
+    auto deferred_loss=reserve_open(21,DM_INPUT);
+    prior_connects=ports.connects;
+    ports.on_input=[&]{ingress({NoticeKind::Label,22,0,kMIDIObjectType_Destination});};
+    open_pending_using(physical,ports);ports.on_input={};
+    CHECK(route(q,deferred_loss)->pending);
+    ingress({NoticeKind::Removed,21,0,kMIDIObjectType_Source});
+    CHECK(route(q,deferred_loss)->terminal.reason==DM_ROUTE_LOST);
+    release_failed(deferred_loss);CHECK(ports.connects==prior_connects);restore();
     uint64_t receiving=reserve_open(21,DM_INPUT);
     open_pending_using(physical,ports);
     CHECK(publish(&physical,receiving,&e)==DM_OK);

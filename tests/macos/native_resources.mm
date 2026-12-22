@@ -1,13 +1,23 @@
 // Test executable compiling the production backend to inspect native-owned
 // registration, port and callback-ownership counts on the real provider.
 // The independent peer is created externally; only its exact refs are used.
+#define DM_RESOURCE_TRACE 1
 #include "../../native/macos/backend.mm"
 #include <chrono>
 #include <cstdlib>
 
 namespace {
 unsigned assertions=0;
-#define CHECK(x) do{++assertions;if(!(x)){std::fprintf(stderr,"resource test line %d: %s\n",__LINE__,#x);std::abort();}}while(0)
+void dump_trace() noexcept {
+    auto* r=registry();if(!r)return;
+    // Never acquire the registry lock while holding a Core lock. CHECK
+    // call sites below are outside both locks.
+    std::lock_guard guard(r->mutex);auto trace=r->resource_trace;
+    Notice note{};
+    while(trace.pop(note))std::fprintf(stderr,"native notice kind=%u ref=%u parent=%u type=%u property=%s\n",
+        unsigned(note.kind),unsigned(note.object),unsigned(note.parent),unsigned(note.type),note.property);
+}
+#define CHECK(x) do{++assertions;if(!(x)){std::fprintf(stderr,"resource test line %d: %s\n",__LINE__,#x);dump_trace();std::abort();}}while(0)
 void check_ok(dm_status value,const dm_error& error,const char* operation,int line) {
     if(value!=DM_OK)std::fprintf(stderr,"resource operation line=%d %s status=%d native=%lld %.*s\n",line,operation,value,static_cast<long long>(error.code),int(error.length),reinterpret_cast<const char*>(error.text));
     CHECK(value==DM_OK);
@@ -29,10 +39,13 @@ Counts counts(dm_context& ctx) {
 }
 }
 int main(int argc,char** argv) {
-    CHECK(argc==3&&pthread_main_np());
-    const auto source=MIDIEndpointRef(std::strtoul(argv[1],nullptr,10));
-    const auto destination=MIDIEndpointRef(std::strtoul(argv[2],nullptr,10));
-    CHECK(source&&destination);
+    CHECK((argc==1||argc==3)&&pthread_main_np());
+    MIDIEndpointRef source=0,destination=0;
+    if(argc==3){
+        source=MIDIEndpointRef(std::strtoul(argv[1],nullptr,10));
+        destination=MIDIEndpointRef(std::strtoul(argv[2],nullptr,10));
+        CHECK(source&&destination);
+    }
     dm_error e{};uint64_t token=0;
     auto status=initialize_process(DM_PREP_BEGIN_DISPATCH,&token,&e);
     if(status==DM_PREPARE_MAIN_PENDING){
@@ -47,6 +60,27 @@ int main(int argc,char** argv) {
         dm_context* ctx=nullptr;ok(create(&ctx,&e),e);CHECK(ctx);
         std::weak_ptr<Core> weak=ctx->core;
         auto base=counts(*ctx);CHECK(base.registrations==1&&!base.ports&&!base.routes);
+        if(cycle==0&&argc==1){
+            // Observe endpoint creation after the real context registers,
+            // instead of acquiring a token before delayed initial Add events.
+            std::puts("READY");std::fflush(stdout);
+            unsigned s=0,d=0;CHECK(std::scanf("%u %u",&s,&d)==2&&s&&d);
+            source=MIDIEndpointRef(s);destination=MIDIEndpointRef(d);
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+            for(;;){
+                bool source_added=false,dest_added=false;
+                {auto* r=registry();std::lock_guard guard(r->mutex);auto journal=r->resource_trace;Notice note{};
+                 while(journal.pop(note))if(note.kind==NoticeKind::Added){
+                     source_added|=note.object==source;dest_added|=note.object==destination;
+                 }}
+                bool stable=false;
+                {std::lock_guard guard(ctx->core->mutex);stable=ctx->core->valid&&!ctx->core->dirty&&
+                    observed(*ctx->core,source,DM_INPUT)&&observed(*ctx->core,destination,DM_OUTPUT);}
+                if(source_added&&dest_added&&stable)break;
+                CHECK(std::chrono::steady_clock::now()<deadline);pump();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
         auto open_one=[&](MIDIEndpointRef ref,uint32_t dir){
             uint64_t presence_token=0,selection=0,gen=0;
             // Await the same authoritative readiness condition an ordinary
@@ -85,8 +119,16 @@ int main(int argc,char** argv) {
             auto active=counts(*ctx);CHECK(active.ports==2&&active.connected==1&&active.routes==2&&active.registrations==1);
             peak_tickets=std::max(peak_tickets,active.tickets);
             dm_terminal terminal_value{};
-            close_route(ctx,input,&terminal_value);CHECK(terminal_value.reason==DM_CLOSE&&!terminal_value.error.domain);release(ctx,input);
-            close_route(ctx,output,&terminal_value);CHECK(terminal_value.reason==DM_CLOSE&&!terminal_value.error.domain);release(ctx,output);
+            auto close_checked=[&](uint64_t gen){
+                close_route(ctx,gen,&terminal_value);
+                if(terminal_value.reason!=DM_CLOSE||terminal_value.error.domain)
+                    std::fprintf(stderr,"resource close cycle=%u round=%u gen=%llu reason=%u operation=%u domain=%u error=%lld %.*s\n",
+                        cycle,round,static_cast<unsigned long long>(gen),terminal_value.reason,terminal_value.operation,
+                        terminal_value.error.domain,static_cast<long long>(terminal_value.error.code),int(terminal_value.error.length),
+                        reinterpret_cast<const char*>(terminal_value.error.text));
+                CHECK(terminal_value.reason==DM_CLOSE&&!terminal_value.error.domain);release(ctx,gen);
+            };
+            close_checked(input);close_checked(output);
             auto idle=counts(*ctx);CHECK(!idle.ports&&!idle.connected&&!idle.routes&&idle.registrations==1);
         }
         shutdown(ctx);auto stopped=counts(*ctx);CHECK(!stopped.ports&&!stopped.routes&&!stopped.registrations&&!ctx->client&&!ctx->registered);

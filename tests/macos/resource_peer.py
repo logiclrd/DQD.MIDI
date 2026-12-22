@@ -5,20 +5,28 @@ import sys
 
 peer = subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                         text=True, bufsize=1)
-def reply():
-    ready, _, _ = select.select([peer.stdout], [], [], 10)
+def reply(process):
+    ready, _, _ = select.select([process.stdout], [], [], 10)
     if not ready:
         raise TimeoutError("Native peer reply")
-    return peer.stdout.readline()
+    return process.stdout.readline()
 
+consumer = subprocess.Popen([sys.argv[2]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            text=True, bufsize=1)
 try:
-    assert reply().strip() == "READY"
+    assert reply(peer).strip() == "READY"
+    assert reply(consumer).strip() == "READY"
     peer.stdin.write("add 0\n")
     peer.stdin.flush()
-    fields = reply().split()
+    fields = reply(peer).split()
     assert len(fields) == 5 and fields[0] == "OK", fields
-    subprocess.run([sys.argv[2], fields[1], fields[2]], check=True, timeout=90)
+    output, _ = consumer.communicate(" ".join(fields[1:3])+"\n", timeout=90)
+    print(output, end="", flush=True)
+    assert consumer.returncode == 0, consumer.returncode
 finally:
+    if consumer.poll() is None:
+        consumer.kill()
+        consumer.wait()
     if peer.poll() is None:
         peer.stdin.write("quit\n")
         peer.stdin.flush()

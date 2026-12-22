@@ -323,11 +323,17 @@ internal static class Program
             Thread.Sleep(200);
             peer.Command("configure-meta");
         }
+        var known=true;
         try{Until(Known,"real directional UMP function blocks");}
         catch(TimeoutException){
             var inventory=c.GetInventory();
             Console.WriteLine($"Actual cache after reconfiguration: authoritative={inventory.IsAuthoritative} input5={input?.GetGroupSupport(5)} output3={output?.GetGroupSupport(3)} diagnostic={inventory.Diagnostic}");
-            throw;
+            // An unavailable known direction is still a failure of that
+            // qualification, but exercise actual unknown-direction history
+            // independently rather than stopping before all transitions.
+            if(input?.GetGroupSupport(5)!=GroupSupport.Unknown||output?.GetGroupSupport(3)!=GroupSupport.Unknown||!inventory.IsAuthoritative)throw;
+            known=false;
+            Console.WriteLine("B3-T3 known-direction discovery FAILED; continuing actual Unknown-direction notification/history characterization.");
         }
         Check(input!.GetGroupSupport(3)==GroupSupport.Unknown&&output!.GetGroupSupport(5)==GroupSupport.Unknown,"no invented opposite-direction knowledge");
         using var route=c.OpenOutput(output!,3);
@@ -359,21 +365,65 @@ internal static class Program
                 Console.WriteLine("B3-T3/T9 actual off-main notification barrier while OS main paused");
             }else Console.WriteLine("Provider did not deliver a pending metadata notice within paused-main interval; controlled ingress test covers this boundary.");
         });
-        Until(()=>route.Terminal!=null&&Find(c,MidiDirection.Output,dest)?.GetGroupSupport(3)==GroupSupport.Unsupported,"metadata disable ingress");
+        Until(()=>route.Terminal!=null&&Find(c,MidiDirection.Output,dest)?.GetGroupSupport(3)==
+            (known?GroupSupport.Unsupported:GroupSupport.Unknown),"metadata disable ingress");
         Check(route.Terminal?.Reason==TerminalReason.GroupLost,"group loss terminal before topology drain");
         Throws<MidiTransportException>(()=>route.Send(new(0xc0,42)));
         Check(unrelated.Terminal==null,"unrelated endpoint survives group loss");
         var disabled=Get(c,MidiDirection.Output,dest);
-        Throws<MidiTransportException>(()=>c.OpenOutput(disabled,3));
+        if(known)Throws<MidiTransportException>(()=>c.OpenOutput(disabled,3));
+        // Unknown remains addressable, even when the provider locally
+        // disables a block whose direction the real cache never confirms.
+        using var disabledRoute=known?null:c.OpenOutput(disabled,3);
         peer.Command("enable-meta");
-        Until(()=>Find(c,MidiDirection.Output,dest)?.GetGroupSupport(3)==GroupSupport.Supported,"metadata reenable");
+        Until(()=>Find(c,MidiDirection.Output,dest)?.GetGroupSupport(3)==
+            (known?GroupSupport.Supported:GroupSupport.Unknown)&&
+            (known||disabledRoute!.Terminal!=null),"metadata reenable");
+        if(!known)Check(disabledRoute!.Terminal?.Reason==TerminalReason.GroupLost,"restoration notification retires unknown group epoch");
         Throws<MidiTransportException>(()=>c.OpenOutput(output!,3));
+        Throws<MidiTransportException>(()=>c.OpenOutput(disabled,3));
         using var recovered=c.OpenOutput(Get(c,MidiDirection.Output,dest),3);
         peer.Command("drop-meta");
         Removed(c,source,dest);
         Check(unrelated.Terminal==null,"unrelated endpoint survives metadata removal");
         peer.Command("drop 0");Removed(c,other.Source,other.Dest);
+        if(!known){
+            Console.WriteLine("B3-T3 actual Unknown-direction disable/restore and history PASS; known-direction qualification still FAILED");
+            throw new Exception("B3-T3 real directional UMP function-block support unavailable in this provider");
+        }
         Console.WriteLine("B3-T3: actual directional discovered metadata and disable/restore");
+    }
+    private static void MetadataStaticSuite(Peer peer)
+    {
+        if(!OperatingSystem.IsMacOSVersionAtLeast(15))return;
+        using var c=Context();
+        var p=peer.Command("metadata-static",allowUnavailable:true);
+        if(p[0]=="UNAVAILABLE")throw new Exception("Static metadata provider unavailable: "+string.Join(" ",p));
+        uint source=uint.Parse(p[1]),dest=uint.Parse(p[2]);
+        var input=Get(c,MidiDirection.Input,source);var output=Get(c,MidiDirection.Output,dest);
+        Console.WriteLine($"Static initial: input3={input.GetGroupSupport(3)} output3={output.GetGroupSupport(3)}");
+        bool Known(){
+            input=Find(c,MidiDirection.Input,source)!;output=Find(c,MidiDirection.Output,dest)!;
+            return input?.GetGroupSupport(3)==GroupSupport.Supported&&output?.GetGroupSupport(3)==GroupSupport.Supported;
+        }
+        try{Until(Known,"actual static bidirectional group 3");}
+        catch(TimeoutException){
+            Console.WriteLine($"Static group support unavailable: input3={input?.GetGroupSupport(3)} output3={output?.GetGroupSupport(3)} diagnostic={c.GetInventory().Diagnostic}");
+            throw;
+        }
+        Check(input!.GetGroupSupport(5)==GroupSupport.Unknown&&output!.GetGroupSupport(5)==GroupSupport.Unknown,"static subset leaves complement unknown");
+        using var readRoute=c.OpenInput(input,3);using var writeRoute=c.OpenOutput(output,3);
+        var other=peer.Add(0);using var unrelated=c.OpenOutput(Get(c,MidiDirection.Output,other.Dest),3);
+        DrainChanges(c);peer.Command("drop-meta");Removed(c,source,dest);
+        Check(readRoute.Terminal!=null&&writeRoute.Terminal!=null&&unrelated.Terminal==null,"actual static endpoint removal fences both routes, not sibling");
+        Throws<MidiTransportException>(()=>c.OpenInput(input,3));Throws<MidiTransportException>(()=>c.OpenOutput(output,3));
+        p=peer.Command("restore-meta-endpoint");source=uint.Parse(p[1]);dest=uint.Parse(p[2]);
+        Until(Known,"restored actual static bidirectional group");
+        using var fresh=c.OpenOutput(output!,3);
+        peer.Command("drop-meta");Removed(c,source,dest);
+        Check(fresh.Terminal!=null&&unrelated.Terminal==null,"restored static route retired independently");
+        peer.Command("drop 0");Removed(c,other.Source,other.Dest);
+        Console.WriteLine("B3-T3 actual static bidirectional metadata, partial subset and endpoint restore PASS; not dynamic directional disable/restore");
     }
     // Test host only: serve the actual native main loop, never pump inside
     // ordinary transport calls. The dispatcher only enqueues a managed action.
@@ -505,6 +555,7 @@ internal static class Program
                         case "main":MainSuite(peer);break;
                         case "offline":OfflineSuite(peer);break;
                         case "metadata":MetadataSuite(peer);break;
+                        case "metadata-static":MetadataStaticSuite(peer);break;
                         case "history":HistorySuite(peer);break;
                         case "ownership":OwnershipSuite(peer);break;
                         default:throw new ArgumentException("Unknown test mode.");

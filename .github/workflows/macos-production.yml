@@ -10,7 +10,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15-intel, macos-15]
+        # Newer provider qualification on the PR/manual run only; don't
+        # duplicate the additional VM runs on every push.
+        runner: ${{ github.event_name == 'push' && fromJSON('["macos-15-intel","macos-15"]') || fromJSON('["macos-15-intel","macos-15","macos-26-intel","macos-26"]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
@@ -48,6 +50,8 @@ jobs:
           import subprocess
           subprocess.run(["python3", "tests/macos/cross_process.py", "build-macos/cross_process_loader", "build-macos/libcross_process_observer.dylib", "build-macos/macos_peer"], check=True, timeout=60)
           PY
+      - name: Raw system UMP cache provider characterization
+        run: python3 tests/macos/metadata_probe.py build-macos/macos_peer build-macos/metadata_probe
       - name: Actual independent peer resource ownership counts
         run: |
           python3 tests/macos/resource_peer.py build-macos/macos_peer build-macos/native_resources
@@ -60,7 +64,7 @@ jobs:
           python3 - <<'PY'
           import subprocess
           results = {}
-          for mode in ("main", "offline", "metadata", "history", "ownership", "collectible", "wrong-thread", "throw", "late", "throw-after-post"):
+          for mode in ("main", "offline", "metadata", "metadata-static", "history", "ownership", "collectible", "wrong-thread", "throw", "late", "throw-after-post"):
               print("B3 real consumer mode:", mode, flush=True)
               try:
                   results[mode] = subprocess.run(["dotnet", "build-macos/consumer/MacConsumer.dll", "build-macos/macos_peer", mode], timeout=180).returncode

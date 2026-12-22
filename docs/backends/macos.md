@@ -485,3 +485,60 @@ disable/restore. Use named SDK direction and UI hint constants and try an
 explicit post-registration block reconfiguration (away, then back) if
 initial observed direction remains unknown. The test still fails if the
 actual cache never establishes confirmed directional groups.
+
+## Independent user qualification and fourth continuation
+
+At 56e9fc7 the user's Intel macOS 15.7.2/.NET 10.0.5 run returned
+1639 assertions, four contexts, 100 input + 100 output opens, zero
+registered/port/route counts after each teardown, peak one callback
+ticket and zero after bounded idle. This is a real positive T7/T9 result.
+The user's separate dynamic metadata run reproduced the provider problem:
+the mutable producer's directional blocks were enabled; both documented
+post-registration reconfigurations returned success, but the independent
+consumer cache remained authoritative with input group 5 and output group
+3 Unknown. No known-direction claim was made. On the same checkpoint the
+two actual Intel CI consumer runs ([PR](https://github.com/logiclrd/DQD.MIDI/actions/runs/51116220918/job/157849445161)
+and [push](https://github.com/logiclrd/DQD.MIDI/actions/runs/51116206876/job/157849388602))
+passed main 378, offline 23, history 46, ownership 154/156, collectible 9,
+dispatch failure modes 6 each, and native controlled policy 434. They
+reproduced Unknown after reconfiguration. Resource-count runs also had
+real intermittent failures (one publication terminal DM_ROUTE_LOST during
+a valid reconciliation, one non-close terminal on close), so the user's
+pass is not a blanket CI pass. A preceding Intel CI resource count
+[157842290127](https://github.com/logiclrd/DQD.MIDI/actions/runs/51114206698/job/157842290127)
+also passed with 1639 assertions and the same ticket/count profile.
+
+An independent [MIDI2Kit report](https://midi2kit.dev/blog/2026-03-31-midi2-journey-08-macos15-new-apis)
+describes similar generic errors on macOS 15 and a narrow successful
+static bidirectional configuration on macOS 26.4. This is an external
+lead, not qualification or an Apple-confirmed defect. Add a separate
+static bidirectional fixture using those documented SDK parameters,
+qualifying known group 3 in both exact directions, uncovered group 5
+Unknown, endpoint removal and restoration if actually available. Keep
+the original non-static differing directional groups and mutable-block
+disable/restore test strict. If both advertised directions are actually
+Unknown, continue testing real update/retirement/restore history and
+Unknown addressability, then still fail known-direction qualification.
+No inferred direction from local producer values or hints. The new raw
+cache observer does not load DQD.MIDI; separately records the system
+manager's raw block getters on its true main thread with both an existing
+cache (before the provider is created) and a fresh cache. Raw observation
+exit success is explicitly not a group capability pass. Add macOS 26
+Intel/ARM64 PR/manual runner candidates, retaining both macOS 15
+architectures and all existing tests. The new tests need actual execution.
+
+Production open completion now distinguishes a pending unrelated
+reconciliation from selection loss: after successful native create or
+connect, an unpublished reservation cannot be published while dirty, but
+it need not be retired solely for an unrelated event. Input create can
+retain exactly one unconnected port/ticket and defer connect until the
+owner reconciles the exact still-live reservation; publication remains
+gated by dirty/metadata/history barriers. Exact loss/cancel while deferred
+reclaims without connecting. Controlled injected label notices during
+input create, connect, output create, and intervening removal exercise
+this distinction. Count-change race evidence must match the enumerated
+direction. Native resource fixture starts with registered context before
+independent peer publishes its endpoints, awaits detailed exact Add
+notices and authoritative selections, and prints bounded test-only
+native ingress history and operation/terminal details on failure. No
+automatic retry or suppression of real terminal events.

@@ -114,9 +114,11 @@ int main(){
                 if(op=="quit")break;
                 if(op=="recv"){trace->drain();continue;}
 #ifdef DM_PEER_METADATA
-                if(op=="metadata"){
+                if(op=="metadata"||op=="metadata-static"){
                     if(!pthread_main_np())return 2;
                     if(@available(macOS 15.0,*)){
+                        const bool static_config=op=="metadata-static";
+                        const unsigned expected_blocks=static_config?1:2;
                         MIDI2DeviceManufacturer manufacturer{};
                         // SDK MIDIUMPCI.h: one-byte IDs have trailing zeroes.
                         // 0x7d is the non-commercial SysEx manufacturer ID.
@@ -127,29 +129,32 @@ int main(){
                         meta=[[MIDIUMPMutableEndpoint alloc] initWithName:@"DQD.B3 metadata" deviceInfo:info
                             productInstanceID:@"DQD-B3-T3" MIDIProtocol:kMIDIProtocol_2_0 destinationCallback:^(const MIDIEventList* list,void*){trace->receive(3,list);}];
                         if(!meta){std::cout<<"UNAVAILABLE MIDIUMPMutableEndpoint initializer returned nil"<<std::endl;continue;}
-                        inputBlock=[[MIDIUMPMutableFunctionBlock alloc] initWithName:@"Remote input" direction:kMIDIUMPFunctionBlockDirectionInput
-                            firstGroup:3 totalGroupsSpanned:1 maxSysEx8Streams:0 MIDI1Info:MIDIUMPFunctionBlockMIDI1Info(0) UIHint:kMIDIUMPFunctionBlockUIHintReceiver isEnabled:YES];
-                        outputBlock=[[MIDIUMPMutableFunctionBlock alloc] initWithName:@"Remote output" direction:kMIDIUMPFunctionBlockDirectionOutput
+                        inputBlock=[[MIDIUMPMutableFunctionBlock alloc] initWithName:static_config?@"Remote bidirectional":@"Remote input"
+                            direction:static_config?kMIDIUMPFunctionBlockDirectionBidirectional:kMIDIUMPFunctionBlockDirectionInput
+                            firstGroup:3 totalGroupsSpanned:1 maxSysEx8Streams:0 MIDI1Info:MIDIUMPFunctionBlockMIDI1Info(0)
+                            UIHint:static_config?kMIDIUMPFunctionBlockUIHintUnknown:kMIDIUMPFunctionBlockUIHintReceiver isEnabled:YES];
+                        outputBlock=static_config?nil:[[MIDIUMPMutableFunctionBlock alloc] initWithName:@"Remote output" direction:kMIDIUMPFunctionBlockDirectionOutput
                             firstGroup:5 totalGroupsSpanned:1 maxSysEx8Streams:0 MIDI1Info:MIDIUMPFunctionBlockMIDI1Info(0) UIHint:kMIDIUMPFunctionBlockUIHintSender isEnabled:YES];
                         NSError* error=nil;
                         MIDIUMPMutableEndpoint* endpoint=meta;
-                        if(!inputBlock||!outputBlock){std::cout<<"UNAVAILABLE FunctionBlock initializer returned nil (input="<<bool(inputBlock)<<", output="<<bool(outputBlock)<<")"<<std::endl;continue;}
-                        std::cerr<<"metadata protocol=2 main="<<pthread_main_np()<<" initial enabled="<<bool(endpoint.isEnabled)
+                        if(!inputBlock||(!static_config&&!outputBlock)){std::cout<<"UNAVAILABLE FunctionBlock initializer returned nil (input="<<bool(inputBlock)<<", output="<<bool(outputBlock)<<")"<<std::endl;continue;}
+                        std::cerr<<"metadata static="<<static_config<<" protocol=2 main="<<pthread_main_np()<<" initial enabled="<<bool(endpoint.isEnabled)
                             <<" blocks="<<endpoint.mutableFunctionBlocks.count<<" refs="<<endpoint.MIDISource<<"/"<<endpoint.MIDIDestination<<std::endl;
                         if(endpoint.isEnabled&&![endpoint setEnabled:NO error:&error]){
                             std::cout<<"UNAVAILABLE disable before registration "<<(error.localizedDescription.UTF8String?:"no NSError")<<std::endl;continue;
                         }
                         error=nil;
-                        if(![endpoint registerFunctionBlocks:@[inputBlock,outputBlock] markAsStatic:NO error:&error]){
+                        NSArray<MIDIUMPMutableFunctionBlock*>* configuration=static_config?@[inputBlock]:@[inputBlock,outputBlock];
+                        if(![endpoint registerFunctionBlocks:configuration markAsStatic:static_config error:&error]){
                             std::cerr<<"registerFunctionBlocks returned NO: "<<(error.localizedDescription.UTF8String?:"no NSError")
                                 <<"; enabled="<<bool(endpoint.isEnabled)<<" blocks="<<endpoint.mutableFunctionBlocks.count<<std::endl;
                             // Public writable property is an alternative configuration
                             // candidate, not evidence of registration or discovery.
-                            if(!endpoint.isEnabled&&endpoint.mutableFunctionBlocks.count!=2){
-                                endpoint.mutableFunctionBlocks=@[inputBlock,outputBlock];
+                            if(!endpoint.isEnabled&&endpoint.mutableFunctionBlocks.count!=expected_blocks){
+                                endpoint.mutableFunctionBlocks=configuration;
                                 std::cerr<<"mutableFunctionBlocks setter count="<<endpoint.mutableFunctionBlocks.count<<std::endl;
                             }
-                            if(endpoint.mutableFunctionBlocks.count!=2){
+                            if(endpoint.mutableFunctionBlocks.count!=expected_blocks){
                                 std::cout<<"UNAVAILABLE registerFunctionBlocks and property configuration failed"<<std::endl;continue;
                             }
                         }
@@ -159,8 +164,8 @@ int main(){
                         }
                         std::cerr<<"metadata enable: enabled="<<bool(endpoint.isEnabled)<<" blocks="<<endpoint.functionBlocks.count
                             <<" mutable="<<endpoint.mutableFunctionBlocks.count<<std::endl;
-                        if(!endpoint.isEnabled||endpoint.functionBlocks.count!=2||!endpoint.MIDISource||!endpoint.MIDIDestination){
-                            std::cout<<"UNAVAILABLE enabled endpoint did not expose two blocks and exact refs"<<std::endl;continue;
+                        if(!endpoint.isEnabled||endpoint.functionBlocks.count!=expected_blocks||!endpoint.MIDISource||!endpoint.MIDIDestination){
+                            std::cout<<"UNAVAILABLE enabled endpoint did not expose expected blocks and exact refs"<<std::endl;continue;
                         }
                         for(MIDIUMPFunctionBlock* block in endpoint.functionBlocks)
                             std::cerr<<"fixture block id="<<unsigned(block.functionBlockID)<<" direction="<<unsigned(block.direction)
@@ -188,6 +193,19 @@ int main(){
                         bool a=reconfigure(inputBlock,away?4:3,kMIDIUMPFunctionBlockDirectionInput,kMIDIUMPFunctionBlockUIHintReceiver);
                         bool b=reconfigure(outputBlock,away?6:5,kMIDIUMPFunctionBlockDirectionOutput,kMIDIUMPFunctionBlockUIHintSender);
                         std::cout<<(a&&b?"OK":"ERR mutable function block reconfiguration")<<std::endl;
+                    }else std::cout<<"ERR metadata unavailable"<<std::endl;
+                    continue;
+                }
+                if(op=="restore-meta-endpoint"){
+                    if(!pthread_main_np())return 2;
+                    if(@available(macOS 15.0,*)){
+                        NSError* error=nil;MIDIUMPMutableEndpoint* endpoint=meta;
+                        bool ok=[endpoint setEnabled:YES error:&error];
+                        std::cerr<<"metadata endpoint restore returned="<<ok<<" error="<<(error.localizedDescription.UTF8String?:"no NSError")
+                            <<" enabled="<<bool(endpoint.isEnabled)<<" refs="<<endpoint.MIDISource<<"/"<<endpoint.MIDIDestination<<std::endl;
+                        if(endpoint.isEnabled&&endpoint.MIDISource&&endpoint.MIDIDestination)
+                            std::cout<<"OK "<<endpoint.MIDISource<<" "<<endpoint.MIDIDestination<<std::endl;
+                        else std::cout<<"ERR metadata endpoint restore"<<std::endl;
                     }else std::cout<<"ERR metadata unavailable"<<std::endl;
                     continue;
                 }

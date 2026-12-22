@@ -26,6 +26,9 @@ enum class NoticeKind { Setup, Added, Removed, Label, Eligibility, Ambiguous, Gr
 struct Notice {
     NoticeKind kind; MIDIObjectRef object=0,parent=0; uint32_t type=0; OSStatus error=0;
     bool groups_copied=false; uint32_t supported=0,unsupported=0;
+#ifdef DM_RESOURCE_TRACE
+    char property[96]{};
+#endif
 };
 struct Candidate {
     Physical physical{};
@@ -172,6 +175,9 @@ struct Registry {
     dm_error metadata_error{};
     Identities identities{};
     Ring<MetaEvent,NoticeCapacity> meta_events;
+#ifdef DM_RESOURCE_TRACE
+    Ring<Notice,64> resource_trace; // test-only bounded failure diagnostic
+#endif
     CFRunLoopSourceRef meta_source=nullptr;
     CFRunLoopRef meta_loop=nullptr;
     // Private owner thread only: at most one pending event deadline timer.
@@ -217,6 +223,12 @@ bool affects(const Notice& note,const Candidate& p) noexcept {
 // Caller owns registry mutex; mirror publication and local ingress effects
 // have one ordering boundary. No native API/getter runs under this guard.
 void ingress_locked(Registry& registry,Notice note) noexcept {
+#ifdef DM_RESOURCE_TRACE
+    if(registry.resource_trace.count==registry.resource_trace.data.size()){
+        Notice old{};(void)registry.resource_trace.pop(old);
+    }
+    (void)registry.resource_trace.push(note);
+#endif
     for(auto* ctx:registry.contexts)if(ctx) {
         auto& c=*ctx->core;
         {
@@ -353,7 +365,11 @@ void notification(const MIDINotification* n) noexcept {
             auto p=a->propertyName;
             auto kind=CFEqual(p,kMIDIPropertyOffline)||CFEqual(p,kMIDIPropertyPrivate)?NoticeKind::Eligibility:
                 CFEqual(p,kMIDIPropertyName)||CFEqual(p,kMIDIPropertyDisplayName)||CFEqual(p,kMIDIPropertyUniqueID)?NoticeKind::Label:NoticeKind::Ambiguous;
-            ingress({kind,a->object,0,uint32_t(a->objectType)});
+            Notice note{kind,a->object,0,uint32_t(a->objectType)};
+#ifdef DM_RESOURCE_TRACE
+            (void)CFStringGetCString(p,note.property,sizeof note.property,kCFStringEncodingUTF8);
+#endif
+            ingress(note);
             break;
         }
         case kMIDIMsgIOError:{
@@ -823,7 +839,10 @@ bool matching_history(const Core& c) noexcept {
     while(journal.pop(note)){
         if(note.kind!=NoticeKind::Removed&&note.kind!=NoticeKind::Added&&note.kind!=NoticeKind::Eligibility&&note.kind!=NoticeKind::Ambiguous)continue;
         if(!c.unstable_ref){
-            if(endpoint_type(note.type)&&(note.kind==NoticeKind::Removed||note.kind==NoticeKind::Added))return true;
+            if(endpoint_type(note.type)&&(note.kind==NoticeKind::Removed||note.kind==NoticeKind::Added)){
+                const auto dir=(note.type&~uint32_t(kMIDIObjectType_ExternalMask))==kMIDIObjectType_Source?DM_INPUT:DM_OUTPUT;
+                if(dir==c.unstable_direction)return true;
+            }
             continue;
         }
         if(note.object==c.unstable_ref&&endpoint_type(note.type)){
@@ -1041,26 +1060,33 @@ template<class Ports> void open_pending_using(dm_context& ctx,Ports& native) noe
             gen=r.gen;group=r.group;dir=r.direction;endpoint=MIDIEndpointRef(o->key);
         }
         auto& port=ctx.ports[i];port.endpoint=endpoint;
-        dm_error error{};
+        dm_error error{};bool defer=false;
         if(dir==DM_INPUT){
-            auto ticket=make_ticket(ctx.core,gen,group);
-            if(!ticket)error=local_error(DM_CAPACITY,"CoreMIDI retained input block capacity");
-            else {
-                port.ticket=ticket;
-                auto rc=native.input(ctx.client,&port.ref,ticket);
-                if(rc)error=os_error(rc,"MIDIInputPortCreateWithProtocol");
-                else if(!port.ref)error=local_error(DM_FAILED,"CoreMIDI input port returned zero ref");
+            // If unrelated ingress occurred during the native create, retain
+            // this unpublished port and ticket. Do not begin ConnectSource
+            // until reconciliation again verifies the exact reservation.
+            if(!port.ref){
+                auto ticket=make_ticket(ctx.core,gen,group);
+                if(!ticket)error=local_error(DM_CAPACITY,"CoreMIDI retained input block capacity");
                 else {
-                    bool current=false;
-                    {
-                        std::lock_guard lock(c.mutex);auto& r=c.routes[i];current=r.gen==gen&&!c.dirty&&can_publish(c,r);
-                    }
-                    if(current){
-                        rc=native.connect(port.ref,endpoint,ticket.get());
-                        if(rc)error=os_error(rc,"MIDIPortConnectSource");
-                        else port.connected=true;
-                    } else error=local_error(DM_STALE,"CoreMIDI input selection changed during port creation");
+                    port.ticket=ticket;
+                    auto rc=native.input(ctx.client,&port.ref,ticket);
+                    if(rc)error=os_error(rc,"MIDIInputPortCreateWithProtocol");
+                    else if(!port.ref)error=local_error(DM_FAILED,"CoreMIDI input port returned zero ref");
                 }
+            }
+            if(!error.domain){
+                bool current=false;
+                {
+                    std::lock_guard lock(c.mutex);auto& r=c.routes[i];
+                    current=r.gen==gen&&can_publish(c,r);
+                    defer=current&&c.dirty;
+                }
+                if(current&&!defer){
+                    auto rc=native.connect(port.ref,endpoint,port.ticket.get());
+                    if(rc)error=os_error(rc,"MIDIPortConnectSource");
+                    else port.connected=true;
+                } else if(!current)error=local_error(DM_STALE,"CoreMIDI input selection changed during port creation");
             }
         } else {
             auto rc=native.output(ctx.client,&port.ref);
@@ -1069,9 +1095,15 @@ template<class Ports> void open_pending_using(dm_context& ctx,Ports& native) noe
         }
         {
             std::lock_guard lock(c.mutex);
-            auto& r=c.routes[i];r.pending=false;
+            auto& r=c.routes[i];
             if(error.domain)retire(r,DM_ROUTE_FAILURE,error,DM_OP_BACKEND);
-            else if(!can_publish(c,r)||c.dirty)retire(r,DM_ROUTE_LOST);
+            else if(!can_publish(c,r))retire(r,DM_ROUTE_LOST);
+            // A completed native operation need not be retired solely
+            // because unrelated reconciliation is pending: publish already
+            // gates on dirty, metadata pending, and the exact selection.
+            // If unfinished (deferred ConnectSource), the ingress kick will
+            // resume it only after reconciliation, without creating again.
+            r.pending=defer&&!r.terminal.reason;
             signal(c);
         }
     }
