@@ -362,6 +362,15 @@ int main(int argc,char** argv) {
             ctx.verify_shutdown();
             std::cout<<"Native fault checkpoint: destroy joined context\n";
         }
+        // Exercise the last-owner teardown/recreate boundary repeatedly on
+        // the native-only caller, without relying on a .NET caller COM apartment
+        // or keeping an MTA anchor alive between independent sessions.
+        for(unsigned i=0;i<8;++i){
+            std::cout<<"Native fault checkpoint: standalone owner recreation "<<i+1<<"/8\n";
+            Context standalone;
+            standalone.verify_shutdown();
+        }
+        std::cout<<"B2-T7: PASS eight standalone owner teardown/recreate cycles\n";
         std::cout<<"native fault tests PASS; assertions="<<assertions<<"; provider-held tickets at exit="<<tickets.load()<<"\n";
         return 0;
     } catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}

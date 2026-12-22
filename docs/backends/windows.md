@@ -57,6 +57,15 @@ production backend change is made based on an unlocalized crash.
   inspection occurs in the native WinRT delivery callback, not the consumer.
   Native async completion only wakes the owner; the owner never blocks for
   an async result in its own completion handler or requires a UI pump.
+- Do not use C++/WinRT's static class helpers (including the Buffer constructor)
+  which use a module-global activation factory cache. Native CI exposed an
+  intermittent ARM64 access violation creating the next context after partial
+  startup cleanup. This matches the [documented cached-factory lifetime failure
+  in native consumer DLLs](https://devblogs.microsoft.com/oldnewthing/20211105-00/?p=105878/).
+  Acquire exact statics/factory interfaces with RoGetActivationFactory and
+  retain them solely in a worker-local OwnerFactories object, destroyed before
+  balancing RoUninitialize. No global cache to clear concurrently, no retained
+  MTA usage cookie, no changes to the ratified image-only pin policy.
 - **Ratified module residency exception:** before registering any native delegate
   the DLL pins its own image using `GetModuleHandleExW(FROM_ADDRESS | PIN)`.
   It stays loaded for process lifetime (including collectible managed

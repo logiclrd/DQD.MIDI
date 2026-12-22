@@ -101,6 +101,33 @@ struct Apartment {
     HRESULT result=RoInitialize(RO_INIT_MULTITHREADED);
     ~Apartment(){if(SUCCEEDED(result))RoUninitialize();}
 };
+// Static class helpers in C++/WinRT use a module-global activation factory
+// cache. Its pointers can outlive the last COM apartment (this DLL is not a
+// COM server and intentionally stays mapped). Get exact statics/factory
+// interfaces via RoGetActivationFactory instead, and own these references only
+// for the lifetime of this worker apartment. No implicit COM initialization,
+// shared cache-clear race, or retained MTA usage cookie.
+struct OwnerFactories {
+    IMidiInPortStatics input{nullptr};
+    IMidiOutPortStatics output{nullptr};
+    IDeviceInformationStatics2 enumeration{nullptr};
+    IBufferFactory buffer{nullptr};
+    template<class Class,class Interface> static Interface const& get(Interface& instance) {
+        if(!instance){
+            hstring name{name_of<Class>()};
+            Interface factory{nullptr};
+            check_hresult(::RoGetActivationFactory(reinterpret_cast<HSTRING>(get_abi(name)),
+                guid_of<Interface>(),put_abi(factory)));
+            if(!factory)throw local_error(DM_FAILED,"RoGetActivationFactory returned null");
+            instance=std::move(factory);
+        }
+        return instance;
+    }
+    auto const& in(){return get<MidiInPort>(input);}
+    auto const& out(){return get<MidiOutPort>(output);}
+    auto const& info(){return get<DeviceInformation>(enumeration);}
+    auto const& buffers(){return get<Buffer>(buffer);}
+};
 struct Ingress {
     TicketPtr t;
     unsigned dir;
@@ -179,16 +206,16 @@ struct Watch {
     event_token token[5]{};
     unsigned registered=0;
     bool started=false;
-    void start(const std::shared_ptr<Core>& c,unsigned dir,uint64_t epoch) {
+    void start(const std::shared_ptr<Core>& c,OwnerFactories& factories,unsigned dir,uint64_t epoch) {
 #ifdef DM_WINDOWS_TEST_ONLY
         test_owner_checkpoint(dir==DM_INPUT?"input selector":"output selector");
 #endif
-        auto selector=dir==DM_INPUT?MidiInPort::GetDeviceSelector():MidiOutPort::GetDeviceSelector();
+        auto selector=dir==DM_INPUT?factories.in().GetDeviceSelector():factories.out().GetDeviceSelector();
         auto properties=single_threaded_vector<hstring>({L"System.Devices.InterfaceEnabled",L"System.ItemNameDisplay"});
 #ifdef DM_WINDOWS_TEST_ONLY
         test_owner_checkpoint(dir==DM_INPUT?"create input watcher":"create output watcher");
 #endif
-        object=DeviceInformation::CreateWatcher(selector,properties,DeviceInformationKind::DeviceInterface);
+        object=factories.info().CreateWatcher(selector,properties,DeviceInformationKind::DeviceInterface);
         if(!object)throw local_error(DM_FAILED,"CreateWatcher returned null");
 #ifdef DM_WINDOWS_TEST_ONLY
         test_owner_checkpoint(dir==DM_INPUT?"register input callbacks":"register output callbacks");
@@ -375,7 +402,7 @@ void stop_watchers(dm_context& ctx) noexcept {
     {std::lock_guard lock(c.mutex);++c.epoch;c.ingress={};}
     for(auto& w:ctx.watchers)cleanup_failure(c,w.revoke());
 }
-bool start_watchers(dm_context& ctx,bool recovery) noexcept {
+bool start_watchers(dm_context& ctx,OwnerFactories& factories,bool recovery) noexcept {
     auto& c=*ctx.state;uint64_t epoch;
     {
         std::lock_guard lock(c.mutex);
@@ -387,12 +414,12 @@ bool start_watchers(dm_context& ctx,bool recovery) noexcept {
 #ifdef DM_WINDOWS_TEST_ONLY
         const auto test_start=Clock::now();
 #endif
-        ctx.watchers[0].start(ctx.state,DM_INPUT,epoch);
+        ctx.watchers[0].start(ctx.state,factories,DM_INPUT,epoch);
 #ifdef DM_WINDOWS_TEST_ONLY
         ctx.test_input_start_ms=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-test_start).count();
         if(test_partial_start.exchange(false))throw hresult_error(E_ACCESSDENIED);
 #endif
-        ctx.watchers[1].start(ctx.state,DM_OUTPUT,epoch);
+        ctx.watchers[1].start(ctx.state,factories,DM_OUTPUT,epoch);
     } catch(...){
         std::lock_guard lock(c.mutex);lose(c,caught("activate/start MIDI DeviceWatcher"),DM_BACKEND_FAILURE);
     }
@@ -446,7 +473,7 @@ template<class T> void install_completion(const std::shared_ptr<Core>& c,NativeR
     n.completion=std::make_shared<Completion>(c);
     op.Completed([p=n.completion](IAsyncOperation<T> const& a,winrt::Windows::Foundation::AsyncStatus status) noexcept {p->callback(a,status);});
 }
-void issue_open(dm_context& ctx,size_t i) noexcept {
+void issue_open(dm_context& ctx,OwnerFactories& factories,size_t i) noexcept {
     auto& c=*ctx.state;auto& n=ctx.native[i];uint64_t gen=0;
     try {
         std::wstring id;unsigned dir;
@@ -467,11 +494,11 @@ void issue_open(dm_context& ctx,size_t i) noexcept {
             n.gen=gen;n.id=std::move(selected);
         }
         if(dir==DM_INPUT){
-            n.in_op=MidiInPort::FromIdAsync(n.id);
+            n.in_op=factories.in().FromIdAsync(n.id);
             if(!n.in_op)throw local_error(DM_FAILED,"Input FromIdAsync returned null operation");
             install_completion(ctx.state,n,n.in_op);
         } else {
-            n.out_op=MidiOutPort::FromIdAsync(n.id);
+            n.out_op=factories.out().FromIdAsync(n.id);
             if(!n.out_op)throw local_error(DM_FAILED,"Output FromIdAsync returned null operation");
             install_completion(ctx.state,n,n.out_op);
         }
@@ -556,7 +583,7 @@ constexpr bool result_mismatch=false;
         r->pending=false;signal(c);
     }
 }
-void send_one(dm_context& ctx,size_t i) noexcept {
+void send_one(dm_context& ctx,OwnerFactories& factories,size_t i) noexcept {
     auto& c=*ctx.state;auto& n=ctx.native[i];Request* request=nullptr;
     {
         std::lock_guard lock(c.mutex);request=ctx.sends[i];if(!request)return;
@@ -570,7 +597,7 @@ void send_one(dm_context& ctx,size_t i) noexcept {
     }
     dm_status status=DM_OK;dm_error e{};
     try{
-        Buffer buffer(request->length);buffer.Length(request->length);
+        auto buffer=factories.buffers().Create(request->length);buffer.Length(request->length);
         std::memcpy(buffer.data(),request->bytes,request->length);
         test_barrier(ctx,TestPhase::BeforeSend);
         // Buffer allocation may have taken time; fence again before SendBuffer.
@@ -598,7 +625,7 @@ void reclaim(dm_context& ctx,size_t i) noexcept {
     std::lock_guard lock(c.mutex);auto& r=c.routes[i];
     if(r.gen&&r.abandoned&&!ctx.sends[i]){r={};signal(c);}
 }
-void refresh_owner(dm_context& ctx,Request& request) noexcept {
+void refresh_owner(dm_context& ctx,OwnerFactories& factories,Request& request) noexcept {
     auto& c=*ctx.state;bool needs_recovery;
     {
         std::lock_guard lock(c.mutex);needs_recovery=!c.valid;
@@ -611,7 +638,7 @@ void refresh_owner(dm_context& ctx,Request& request) noexcept {
         } catch(...){std::lock_guard lock(c.mutex);lose(c,caught("Refresh watcher status"));}
     }
     {std::lock_guard lock(c.mutex);needs_recovery=!c.valid&&!c.stopped;}
-    if(needs_recovery){stop_watchers(ctx);start_watchers(ctx,true);}
+    if(needs_recovery){stop_watchers(ctx);start_watchers(ctx,factories,true);}
     std::lock_guard lock(c.mutex);
     ctx.refresh_request=nullptr;finish(c,request,c.stopped?DM_CLOSED:c.valid&&c.ready?DM_OK:DM_HISTORY,c.history_error);
 }
@@ -630,7 +657,10 @@ void owner(dm_context& ctx) noexcept {
         std::lock_guard lock(c.mutex);lose(c,hr_error(apartment.result,"RoInitialize(MTA)"),DM_BACKEND_FAILURE);
         c.initial_done=true;c.worker_finished=true;kick(c);return;
     }
-    auto initial=start_watchers(ctx,false);
+    // Declared after Apartment: every factory Release runs before RoUninitialize,
+    // even after a partial initialization failure and when other contexts exist.
+    OwnerFactories factories;
+    auto initial=start_watchers(ctx,factories,false);
 #ifdef DM_WINDOWS_TEST_ONLY
     test_owner_checkpoint(initial?"initial watchers reconciled":"initial watcher start failed");
 #endif
@@ -638,7 +668,7 @@ void owner(dm_context& ctx) noexcept {
     if(initial)for(;;) {
         uint64_t version;bool stop;Request* refresh;
         {std::lock_guard lock(c.mutex);version=c.work;stop=c.stopped;refresh=ctx.refresh_request;}
-        if(refresh)refresh_owner(ctx,*refresh);
+        if(refresh)refresh_owner(ctx,factories,*refresh);
 #ifdef DM_WINDOWS_TEST_ONLY
         int direction;
         {std::lock_guard lock(c.mutex);direction=ctx.test_stop_direction;ctx.test_stop_direction=-1;}
@@ -651,9 +681,9 @@ void owner(dm_context& ctx) noexcept {
         bool pending=false;
         for(size_t i=0;i<ctx.native.size();++i){
             reclaim(ctx,i);
-            if(!stop)issue_open(ctx,i);
+            if(!stop)issue_open(ctx,factories,i);
             finish_open(ctx,ctx.native[i]);
-            send_one(ctx,i);
+            send_one(ctx,factories,i);
             reclaim(ctx,i);
             pending|=ctx.native[i].pending();
         }
