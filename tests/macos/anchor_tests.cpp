@@ -8,6 +8,8 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <string>
 
 namespace {
 unsigned assertions=0;
@@ -17,7 +19,7 @@ using Identity=dm_status(*)(uint32_t*,uint64_t*,dm_error*);
 using Services=unsigned(*)();
 }
 int main(int argc,char** argv) {
-    CHECK(argc==2);
+    CHECK(argc==2||argc==3);
     void* image=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL);
     CHECK(image);
     auto prep=reinterpret_cast<Prep>(dlsym(image,"b3_prepare"));
@@ -28,6 +30,20 @@ int main(int argc,char** argv) {
     (void)pthread_threadid_np(nullptr,&caller);
     CHECK(identity(&client,&worker,&e)==DM_INITIALIZATION_REQUIRED);
     CHECK(!client&&!worker&&!services()&&e.domain==DM_DOMAIN_ABI&&e.code==DM_INITIALIZATION_REQUIRED);
+    if(argc==3){
+        CHECK(std::strcmp(argv[2],"--partial-failure")==0);
+        auto fail=reinterpret_cast<Prep>(dlsym(image,"b3_prepare_fail"));CHECK(fail);
+        e={};CHECK(fail(&e)==DM_FAILED&&e.domain==DM_DOMAIN_ABI&&e.code==DM_FAILED);
+        std::string message(reinterpret_cast<const char*>(e.text),e.length);
+        CHECK(message=="controlled failure after native anchor client creation");
+        e={};CHECK(identity(&client,&worker,&e)==DM_FAILED&&!client&&!worker);
+        e={};CHECK(prep(&e)==DM_FAILED&&std::string(reinterpret_cast<const char*>(e.text),e.length)==message);
+        CHECK(dlclose(image)==0);
+        image=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL|RTLD_NOLOAD);CHECK(image);
+        CHECK(dlclose(image)==0);
+        std::printf("B3 anchor partial activation controlled failure PASS: %u assertions; no retry or false ready\n",assertions);
+        return 0;
+    }
     std::array<std::thread,8> threads;
     std::array<dm_status,8> results{};
     std::array<dm_error,8> errors{};

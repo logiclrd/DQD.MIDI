@@ -81,7 +81,14 @@ internal static class Program
     private static MidiEndpoint Get(MidiContext c,MidiDirection direction,uint exactRef)
     {
         MidiEndpoint? result=null;
-        Until(()=>(result=Find(c,direction,exactRef))!=null,$"exact fixture {direction}/{exactRef}, inventory={c.GetInventory().Diagnostic}");
+        try{Until(()=>(result=Find(c,direction,exactRef))!=null,$"exact fixture {direction}/{exactRef}");}
+        catch(TimeoutException){
+            var inventory=c.GetInventory();
+            Console.WriteLine($"TIMEOUT inventory authoritative={inventory.IsAuthoritative} revision={inventory.Revision} diagnostic={inventory.Diagnostic}");
+            foreach(var endpoint in inventory.Endpoints)Console.WriteLine($"  {endpoint.Direction} {endpoint.Name} {endpoint.Detail}");
+            while(c.TryReadChange() is {} change)Console.WriteLine($"  CHANGE {change.Revision} {change.Kind} {change.Reason} {change.Endpoint?.Detail}");
+            throw;
+        }
         return result!;
     }
     private static MidiReception Read(MidiConnection r)
