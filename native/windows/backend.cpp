@@ -28,6 +28,14 @@ using Clock=std::chrono::steady_clock;
 #ifdef DM_WINDOWS_TEST_ONLY
 enum class TestPhase { None, BeforeIssue, AfterIssue, BeforeReady, BeforeSend };
 std::atomic<bool> test_partial_start{false};
+// Only populated by the create() caller after joining a failed startup owner.
+// The test must verify cleanup independently of the preserved first HRESULT.
+struct TestStartupCleanup {
+    dm_error cleanup_error{};
+    bool worker_finished=false,watchers_released=false,input_stop_ack=false;
+    long long input_start_ms=0,cleanup_ms=0;
+};
+thread_local TestStartupCleanup test_failed_startup;
 enum class TestOpenFault { None, NullResult, Mismatch, Error };
 struct TestControl {
     TestPhase phase=TestPhase::None;
@@ -300,6 +308,7 @@ struct dm_context {
     HRESULT test_init_result=E_FAIL, test_apartment_result=E_FAIL;
     APTTYPE test_apartment=APTTYPE_CURRENT;
     APTTYPEQUALIFIER test_qualifier=APTTYPEQUALIFIER_NONE;
+    long long test_input_start_ms=0,test_start_cleanup_ms=0;
 #endif
 };
 namespace {
@@ -356,8 +365,12 @@ bool start_watchers(dm_context& ctx,bool recovery) noexcept {
         c.ingress={};c.enumerated={};c.stop_requested={};c.stop_ack={};epoch=++c.epoch;
     }
     try {
+#ifdef DM_WINDOWS_TEST_ONLY
+        const auto test_start=Clock::now();
+#endif
         ctx.watchers[0].start(ctx.state,DM_INPUT,epoch);
 #ifdef DM_WINDOWS_TEST_ONLY
+        ctx.test_input_start_ms=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-test_start).count();
         if(test_partial_start.exchange(false))throw hresult_error(E_ACCESSDENIED);
 #endif
         ctx.watchers[1].start(ctx.state,DM_OUTPUT,epoch);
@@ -374,7 +387,15 @@ bool start_watchers(dm_context& ctx,bool recovery) noexcept {
         if(ok){c.ready=true;if(recovery)change(c,DM_RECOVERED);ok=c.valid;}
         c.starting=false;kick(c);
     }
-    if(!ok)stop_watchers(ctx);
+    if(!ok){
+#ifdef DM_WINDOWS_TEST_ONLY
+        const auto test_cleanup_start=Clock::now();
+#endif
+        stop_watchers(ctx);
+#ifdef DM_WINDOWS_TEST_ONLY
+        ctx.test_start_cleanup_ms=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-test_cleanup_start).count();
+#endif
+    }
     return ok;
 }
 bool alive(Core& c,uint64_t gen) noexcept {
@@ -635,7 +656,15 @@ dm_status DM_CALL create(dm_context** out,dm_error* e) noexcept {
             if(c.valid&&c.ready){*out=ctx.release();return DM_OK;}
             *e=c.history_error;c.stopped=true;kick(c);
         }
-        ctx->worker.join();return DM_FAILED;
+        ctx->worker.join();
+#ifdef DM_WINDOWS_TEST_ONLY
+        // No owner or current-epoch callback can mutate these observations
+        // after join/epoch retirement. Record before the context is destroyed.
+        test_failed_startup={c.cleanup_error,c.worker_finished,
+            !ctx->watchers[0].object&&!ctx->watchers[1].object,c.stop_ack[DM_INPUT],
+            ctx->test_input_start_ms,ctx->test_start_cleanup_ms};
+#endif
+        return DM_FAILED;
     } catch(...){*e=caught("initialize Windows owner");return DM_FAILED;}
 }
 void DM_CALL shutdown(dm_context* ctx) noexcept {

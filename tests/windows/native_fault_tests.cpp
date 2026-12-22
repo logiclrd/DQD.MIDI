@@ -283,6 +283,15 @@ int main(int argc,char** argv) {
         check(create(&failed,&e)!=DM_OK&&!failed,"partial start fails");
         std::cout<<"Native fault checkpoint: partial startup failure returned\n";
         check(e.domain==DM_DOMAIN_HRESULT&&e.code==E_ACCESSDENIED,"injected startup HRESULT preserved");
+        const auto& cleanup=test_failed_startup;
+        std::cout<<"Partial-start cleanup: first watcher start ms="<<cleanup.input_start_ms
+            <<"; cleanup ms="<<cleanup.cleanup_ms<<"; input Stopped ack="<<cleanup.input_stop_ack
+            <<"; owner joined="<<cleanup.worker_finished<<"; watchers released="<<cleanup.watchers_released
+            <<"; cleanup error domain="<<cleanup.cleanup_error.domain<<"; code="<<cleanup.cleanup_error.code<<'\n';
+        if(cleanup.cleanup_error.domain)std::cerr<<"Partial-start cleanup error: "
+            <<std::string(reinterpret_cast<const char*>(cleanup.cleanup_error.text),cleanup.cleanup_error.length)<<'\n';
+        check(cleanup.worker_finished&&cleanup.watchers_released,"failed startup owner joined and watchers released");
+        check(cleanup.input_stop_ack&&!cleanup.cleanup_error.domain,"failed startup actual Stopped acknowledgment and no cleanup error");
         {
             std::cout<<"Native fault checkpoint: create ordinary context\n";
             Context ctx;
