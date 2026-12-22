@@ -3,6 +3,7 @@
 // Include the production implementation to exercise the actual guards.
 #include "../../native/macos/backend.mm"
 #include <cstdlib>
+#include <functional>
 
 namespace {
 unsigned assertions=0;
@@ -14,6 +15,35 @@ uint64_t published(Core& c,Observed* o,unsigned group) {
     uint64_t gen=0;CHECK(o&&reserve(c,o->info.presence,o->info.selection[group],o->info.direction,group,&gen)==DM_OK);
     CHECK(can_publish(c,*route(c,gen)));route(c,gen)->published=true;return gen;
 }
+// Controlled native operations execute the production open/reclaim state
+// machines around real API call boundaries, but never pass dummy refs to OS.
+struct ControlledPorts {
+    std::function<void()> on_input,on_connect,on_output;
+    unsigned creates=0,connects=0,disconnects=0,disposes=0,live=0;
+    bool fail_dispose=false;
+    std::shared_ptr<Ticket> provider;
+    OSStatus input(MIDIClientRef,MIDIPortRef* out,std::shared_ptr<Ticket> ticket) noexcept {
+        ++creates;++live;*out=MIDIPortRef(100+creates);provider=std::move(ticket);
+        if(on_input)on_input();
+        return 0;
+    }
+    OSStatus output(MIDIClientRef,MIDIPortRef* out) noexcept {
+        ++creates;++live;*out=MIDIPortRef(100+creates);
+        if(on_output)on_output();
+        return 0;
+    }
+    OSStatus connect(MIDIPortRef,MIDIEndpointRef,void* tag) noexcept {
+        ++connects;CHECK(provider&&tag==provider.get());
+        if(on_connect)on_connect();
+        return 0;
+    }
+    OSStatus disconnect(MIDIPortRef,MIDIEndpointRef) noexcept {++disconnects;return 0;}
+    OSStatus dispose(MIDIPortRef) noexcept {
+        ++disposes;
+        if(fail_dispose)return -50;
+        CHECK(live);--live;return 0;
+    }
+};
 }
 int main() {
     Anchor not_started({nullptr,nullptr,nullptr});
@@ -255,5 +285,128 @@ int main() {
     dm_terminal terminal_value{};CHECK(terminal(&model,ready_gen,&terminal_value)==DM_OK&&terminal_value.reason==DM_ROUTE_LOST);
     cancel(&model,ready_gen);reclaim(model);CHECK(!route(m,ready_gen));
     unregister_context(model);
+    // Native open/cancel/cleanup boundary qualification. The production
+    // C++ code is called with a compile-time controlled port provider.
+    dm_context physical{};physical.core=std::make_shared<Core>();physical.core->anchor=&not_started;physical.anchor=&not_started;
+    auto& q=*physical.core;CHECK(register_context(physical));
+    Candidates endpoints{};endpoints[0]=candidate(21,DM_INPUT);endpoints[1]=candidate(22,DM_OUTPUT);
+    auto enumerate=[&](Candidates& out,dm_error&) noexcept {out=endpoints;return true;};
+    CHECK(reconcile_using(q,true,&e,enumerate)==DM_OK);
+    ControlledPorts ports;
+    auto reserve_open=[&](uint64_t ref,uint32_t dir){
+        auto* o=observed(q,ref,dir);CHECK(o);uint64_t g=0;
+        CHECK(begin(&physical,o->info.presence,o->info.selection[3],dir,3,&g,&e)==DM_OK);return g;
+    };
+    auto release_failed=[&](uint64_t g){
+        CHECK(publish(&physical,g,&e)!=DM_OK&&!route(q,g)->published);
+        cancel(&physical,g);reclaim_using(physical,ports);CHECK(!route(q,g)&&!ports.live);
+    };
+    auto restore=[&](){
+        if(q.valid){
+            // Precise re-add of the synthetic exact ref when it was removed.
+            if(!observed(q,21,DM_INPUT))ingress({NoticeKind::Added,21,0,kMIDIObjectType_Source});
+            if(!observed(q,22,DM_OUTPUT))ingress({NoticeKind::Added,22,0,kMIDIObjectType_Destination});
+        }
+        CHECK(reconcile_using(q,true,&e,enumerate)==DM_OK);
+    };
+    uint64_t before_native=reserve_open(21,DM_INPUT);
+    cancel(&physical,before_native);open_pending_using(physical,ports);reclaim_using(physical,ports);
+    CHECK(!route(q,before_native)&&!ports.creates&&!ports.live);
+    uint64_t during_create=reserve_open(21,DM_INPUT);
+    ports.on_input=[&]{ingress({NoticeKind::Removed,21,0,kMIDIObjectType_Source});};
+    open_pending_using(physical,ports);ports.on_input={};
+    CHECK(ports.creates==1&&!ports.connects&&route(q,during_create)->terminal.reason==DM_ROUTE_LOST);
+    auto retained_old=ports.provider;
+    release_failed(during_create);
+    CHECK(ports.disposes==1&&!ports.disconnects);
+    restore();
+    uint64_t during_connect=reserve_open(21,DM_INPUT);
+    ports.on_connect=[&]{cancel(&physical,during_connect);};
+    open_pending_using(physical,ports);ports.on_connect={};
+    CHECK(ports.connects==1&&route(q,during_connect)->terminal.reason==DM_CLOSE);
+    // A canceled (unpublished) reservation must not be published.
+    CHECK(publish(&physical,during_connect,&e)!=DM_OK);
+    reclaim_using(physical,ports);CHECK(!route(q,during_connect)&&ports.disconnects==1&&!ports.live);
+    uint64_t after_connect=reserve_open(21,DM_INPUT);
+    open_pending_using(physical,ports);
+    CHECK(ports.live==1&&!route(q,after_connect)->pending&&!route(q,after_connect)->published);
+    retained_old->receive(&list,retained_old.get(),128);
+    CHECK(route(q,after_connect)->data.count==0);
+    ingress({NoticeKind::Group,21,0,kMIDIObjectType_Source});
+    CHECK(route(q,after_connect)->terminal.reason==DM_GROUP_LOST);
+    release_failed(after_connect);restore();
+    uint64_t during_output=reserve_open(22,DM_OUTPUT);
+    ports.on_output=[&]{ingress({NoticeKind::Removed,22,0,kMIDIObjectType_Destination});};
+    open_pending_using(physical,ports);ports.on_output={};
+    CHECK(route(q,during_output)->terminal.reason==DM_ROUTE_LOST);
+    release_failed(during_output);restore();
+    uint64_t receiving=reserve_open(21,DM_INPUT);
+    open_pending_using(physical,ports);
+    CHECK(publish(&physical,receiving,&e)==DM_OK);
+    ports.provider->receive(&list,ports.provider.get(),129);
+    CHECK(read(&physical,receiving,&message)==DM_OK&&message.generation==receiving&&message.ticks==129);
+    // Controlled malformed/provider protocol violation: never send invalid
+    // native pointer or malformed list into CoreMIDI itself.
+    MIDIEventList bad{};bad.protocol=kMIDIProtocol_2_0;
+    ports.provider->receive(&bad,ports.provider.get(),130);
+    CHECK(route(q,receiving)->terminal.reason==DM_ROUTE_FAILURE&&read(&physical,receiving,&message)==DM_TERMINAL);
+    cancel(&physical,receiving);reclaim_using(physical,ports);CHECK(!ports.live);
+    uint64_t closing=reserve_open(21,DM_INPUT);
+    open_pending_using(physical,ports);CHECK(publish(&physical,closing,&e)==DM_OK);
+    auto retained_after_dispose=ports.provider;
+    cancel(&physical,closing);
+    ports.fail_dispose=true;const auto before_dispose=ports.disposes;
+    reclaim_using(physical,ports);
+    CHECK(ports.disposes==before_dispose+1&&ports.live==1&&q.observer_failed&&!q.valid);
+    CHECK(route(q,closing)->terminal.reason==DM_CLOSE&&route(q,closing)->terminal.operation==DM_OP_CLOSE&&route(q,closing)->terminal.error.domain);
+    reclaim_using(physical,ports);CHECK(ports.disposes==before_dispose+1&&route(q,closing));
+    // Controlled provider retention can outlive context and native-return
+    // boundary; independent ticket weak state must not retain logical core.
+    unregister_context(physical);std::weak_ptr<Core> weak_physical=physical.core;
+    physical.ports={};physical.core.reset();CHECK(weak_physical.expired());
+    retained_after_dispose->receive(&list,retained_after_dispose.get(),131);
+    retained_old.reset();retained_after_dispose.reset();ports.provider.reset();
+    CHECK(tickets==0);
+    // No-route observer failure must be diagnosable and recoverable.
+    dm_context empty{};empty.core=std::make_shared<Core>();empty.core->anchor=&not_started;empty.anchor=&not_started;CHECK(register_context(empty));
+    auto& z=*empty.core;auto empty_scan=[](Candidates&,dm_error&) noexcept {return true;};
+    CHECK(reconcile_using(z,true,&e,empty_scan)==DM_OK);
+    ingress({NoticeKind::IOError,0,0,0,-50});
+    dm_snapshot no_route{};CHECK(::snapshot(&empty,&no_route,results,DM_MAX_ENDPOINTS,&e)==DM_OK&&!no_route.valid&&e.code==-50);
+    CHECK(z.invalidation&&z.lost.reason==DM_BACKEND_FAILURE);
+    CHECK(reconcile_using(z,true,&e,empty_scan)==DM_OK&&z.valid);
+    unregister_context(empty);
+    // Enumeration failure (-50) is neither absence nor grounds to
+    // ignore native detail. Wait for an exact observed lifecycle notice;
+    // no re-enumeration due to unrelated activity or a final equal snapshot.
+    dm_context race{};race.core=std::make_shared<Core>();race.core->anchor=&not_started;race.anchor=&not_started;CHECK(register_context(race));
+    auto& h=*race.core;Candidates view{};view[0]=candidate(31,DM_INPUT);view[1]=candidate(32,DM_OUTPUT);
+    bool fail=false;unsigned scans=0;ScanEvidence evidence{};
+    auto unstable_scan=[&](Candidates& out,dm_error& error) noexcept {
+        ++scans;
+        if(fail){evidence={true,31,DM_INPUT};error=os_error(-50,"controlled vanished enumerated source");return false;}
+        out=view;return true;
+    };
+    CHECK(reconcile_using(h,true,&e,unstable_scan,&evidence)==DM_OK);
+    auto vanishing=published(h,observed(h,31,DM_INPUT),3);
+    auto continuing=published(h,observed(h,32,DM_OUTPUT),3);
+    fail=true;ingress({NoticeKind::Setup});
+    CHECK(reconcile_using(h,false,&e,unstable_scan,&evidence)==DM_HISTORY&&h.valid&&h.unstable&&h.dirty);
+    auto scan_count=scans;
+    CHECK(reconcile_using(h,false,&e,unstable_scan,&evidence)==DM_HISTORY&&scans==scan_count);
+    ingress({NoticeKind::Label,32,0,kMIDIObjectType_Destination});
+    CHECK(reconcile_using(h,false,&e,unstable_scan,&evidence)==DM_HISTORY&&scans==scan_count);
+    ingress({NoticeKind::Removed,31,0,kMIDIObjectType_Source});view[0]={};fail=false;
+    CHECK(reconcile_using(h,false,&e,unstable_scan,&evidence)==DM_OK&&h.valid&&!h.unstable);
+    CHECK(route(h,vanishing)->terminal.reason==DM_ROUTE_LOST&&!route(h,continuing)->terminal.reason);
+    // No matching event, even if a hypothetical final scan would match:
+    // expiry causes sticky history loss without calling the scan.
+    ingress({NoticeKind::Setup});fail=true;
+    CHECK(reconcile_using(h,false,&e,unstable_scan,&evidence)==DM_HISTORY&&h.unstable);
+    h.unstable_deadline=timestamp()-1;fail=false;scan_count=scans;
+    CHECK(reconcile_using(h,false,&e,unstable_scan,&evidence)==DM_HISTORY&&scans==scan_count&&!h.valid&&h.invalidation);
+    CHECK(route(h,continuing)->terminal.reason==DM_HISTORY_LOST);
+    CHECK(reconcile_using(h,true,&e,unstable_scan,&evidence)==DM_OK&&h.valid);
+    unregister_context(race);
     std::printf("B3 controlled native policy/capture owner PASS: %u assertions; no native MIDI traffic or late-provider occurrence claimed\n",assertions);
 }

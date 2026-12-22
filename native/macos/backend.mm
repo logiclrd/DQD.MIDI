@@ -38,6 +38,13 @@ struct Core : State<DataCapacity,ControlCapacity> {
     Candidates inventory{};
     uint64_t ingress=0;
     bool dirty=false, initial=true, observer_failed=false, metadata_pending=false;
+    // A specifically failed enumeration is gated until matching native
+    // history arrives or the one-shot deadline expires. Never poll.
+    bool unstable=false;
+    MIDIEndpointRef unstable_ref=0;uint32_t unstable_direction=0;
+    uint64_t unstable_epoch=0;
+    int64_t unstable_deadline=0;
+    dm_error unstable_error{};
     Anchor* anchor=nullptr;
 };
 std::atomic<unsigned> tickets{0};
@@ -167,6 +174,9 @@ struct Registry {
     Ring<MetaEvent,NoticeCapacity> meta_events;
     CFRunLoopSourceRef meta_source=nullptr;
     CFRunLoopRef meta_loop=nullptr;
+    // Private owner thread only: at most one pending event deadline timer.
+    CFRunLoopTimerRef history_timer=nullptr;
+    int64_t history_deadline=0;
 };
 // Never destruct this guard concurrently with an infrastructure callback.
 Registry* registry() noexcept {static Registry* const result=new(std::nothrow) Registry;return result;}
@@ -397,10 +407,16 @@ bool copy_endpoint(id object,Metadata& result,dm_error& error,Identities* identi
             if(!pin(block)){error=local_error(DM_HISTORY,"Ambiguous UMP function-block identity");return false;}
             auto direction=unsigned(block.direction),first=unsigned(block.firstGroup),span=unsigned(block.totalGroupsSpanned);
             bool enabled=block.isEnabled;
+            const auto input_before=input.covered,output_before=output.covered;
             input.add(direction,first,span,enabled,2);
             output.add(direction,first,span,enabled,1);
+            if(!input.valid||!output.valid){
+                char detail[256]{};
+                std::snprintf(detail,sizeof detail,"Contradictory UMP block: refs=%u/%u block=%u direction=%u first=%u span=%u enabled=%u counts=%zu covered input=%04x output=%04x",
+                    unsigned(source),unsigned(dest),unsigned(block.functionBlockID),direction,first,span,unsigned(enabled),size_t(blocks.count),input_before,output_before);
+                error=local_error(DM_HISTORY,detail);return false;
+            }
         }
-        if(!input.valid||!output.valid){error=local_error(DM_HISTORY,"Contradictory UMP function-block metadata");return false;}
         MetaEntry a{source,DM_INPUT,input.supported,input.unsupported};
         MetaEntry b{dest,DM_OUTPUT,output.supported,output.unsupported};
         if((!a.ref&&!b.ref)||(a.ref&&!meta_insert(result,a))||(b.ref&&!meta_insert(result,b))){
@@ -712,7 +728,11 @@ bool label(MIDIEndpointRef ref,dm_endpoint& p,dm_error& e) noexcept {
     if(n<0||n>=int(DM_TEXT)){e=local_error(DM_FAILED,"format CoreMIDI endpoint detail");return false;}
     p.detail_length=uint32_t(n);return true;
 }
-bool scan(Candidates& out,dm_error& e) noexcept {
+struct ScanEvidence {
+    bool unstable=false;MIDIEndpointRef ref=0;uint32_t direction=0;
+};
+bool vanished(OSStatus error) noexcept {return error==kMIDIObjectNotFound||error==-50;}
+bool scan(Candidates& out,dm_error& e,ScanEvidence& evidence) noexcept {
     size_t used=0;Metadata metadata{};
     {
         auto* r=registry();if(!r){e=local_error(DM_FAILED,"CoreMIDI registry unavailable");return false;}
@@ -728,30 +748,44 @@ bool scan(Candidates& out,dm_error& e) noexcept {
             if(count>1024){e=local_error(DM_CAPACITY,"CoreMIDI enumerated endpoint capacity");return false;}
             for(ItemCount i=0;i<count;++i){
                 auto ref=dir==DM_INPUT?MIDIGetSource(i):MIDIGetDestination(i);
-                if(!ref){e=local_error(DM_HISTORY,"CoreMIDI enumeration returned zero ref");return false;}
+                if(!ref){e=local_error(DM_HISTORY,"CoreMIDI enumeration returned zero ref");evidence={true,0,dir};return false;}
+                auto failure=[&](OSStatus status,const char* operation){
+                    if(vanished(status)){
+                        evidence={true,ref,dir};char detail[192]{};
+                        std::snprintf(detail,sizeof detail,"%s: enumerated %s ref=%u vanished or invalid",operation,dir==DM_INPUT?"source":"destination",unsigned(ref));
+                        e=os_error(status,detail);
+                    }else e=os_error(status,operation);
+                    return false;
+                };
                 Candidate item{};item.physical.key=ref;item.physical.info.direction=dir;
                 auto rc=MIDIEndpointGetEntity(ref,&item.entity);
                 if(rc){
                     // Virtual endpoints may have no owning entity. Validate
                     // the exact enumerated object independently; a vanished
                     // ref is not evidence of a legitimate parentless endpoint.
-                    if(rc!=kMIDIObjectNotFound||item.entity){e=os_error(rc,"MIDIEndpointGetEntity");return false;}
+                    if(rc!=kMIDIObjectNotFound||item.entity)return failure(rc,"MIDIEndpointGetEntity");
                     SInt32 uid=0;
                     auto probe=MIDIObjectGetIntegerProperty(ref,kMIDIPropertyUniqueID,&uid);
-                    if(probe){e=os_error(probe,"Validate parentless CoreMIDI endpoint");return false;}
+                    if(probe)return failure(probe,"Validate parentless CoreMIDI endpoint");
                 }
                 if(item.entity){
                     rc=MIDIEntityGetDevice(item.entity,&item.device);
-                    if(rc){e=os_error(rc,"MIDIEntityGetDevice");return false;}
+                    if(rc)return failure(rc,"MIDIEntityGetDevice");
                 }
                 bool eligible=true;
-                if(!eligibility(ref,eligible,e)||!eligibility(item.entity,eligible,e)||!eligibility(item.device,eligible,e))return false;
+                if(!eligibility(ref,eligible,e)||!eligibility(item.entity,eligible,e)||!eligibility(item.device,eligible,e)){
+                    if(e.domain==DM_DOMAIN_OSSTATUS&&vanished(OSStatus(e.code)))evidence={true,ref,dir};
+                    return false;
+                }
                 if(!eligible)continue;
                 if(used==out.size()){e=local_error(DM_CAPACITY,"CoreMIDI eligible endpoint capacity");return false;}
                 for(size_t j=0;j<used;++j)if(out[j].physical.key==ref&&out[j].physical.info.direction==dir){
                     e=local_error(DM_HISTORY,"Duplicate ref during CoreMIDI enumeration");return false;
                 }
-                if(!label(ref,item.physical.info,e))return false;
+                if(!label(ref,item.physical.info,e)){
+                    if(e.domain==DM_DOMAIN_OSSTATUS&&vanished(OSStatus(e.code)))evidence={true,ref,dir};
+                    return false;
+                }
                 item.physical.info.addressable=65535; // backend UMP encoding capability only
                 if(auto* meta=meta_find(metadata,ref,dir)){
                     if(meta->blocked==MetaBlock::ManagerRemoved)continue;
@@ -761,7 +795,7 @@ bool scan(Candidates& out,dm_error& e) noexcept {
                 out[used++]=item;
             }
             if(count!=(dir==DM_INPUT?MIDIGetNumberOfSources():MIDIGetNumberOfDestinations())){
-                e=local_error(DM_HISTORY,"CoreMIDI enumeration count changed");return false;
+                e=local_error(DM_HISTORY,"CoreMIDI enumeration count changed");evidence={true,0,dir};return false;
             }
         }
     }
@@ -776,10 +810,31 @@ bool same_metadata(const dm_endpoint& a,const dm_endpoint& b) noexcept {
         a.name_length==b.name_length&&a.detail_length==b.detail_length&&
         !std::memcmp(a.name,b.name,a.name_length)&&!std::memcmp(a.detail,b.detail,a.detail_length);
 }
+// Matching lifecycle evidence is required even if a later snapshot looks
+// identical. A brief enumeration race may occur between the two endpoint
+// disposals and delivery of their exact native notices.
+constexpr int64_t HistoryGraceNs=1000000000; // a single bounded deadline, not a scan interval
+bool matching_history(const Core& c) noexcept {
+    auto journal=c.notices;Notice note{};
+    while(journal.pop(note)){
+        if(note.kind!=NoticeKind::Removed&&note.kind!=NoticeKind::Added&&note.kind!=NoticeKind::Eligibility&&note.kind!=NoticeKind::Ambiguous)continue;
+        if(!c.unstable_ref){
+            if(endpoint_type(note.type)&&(note.kind==NoticeKind::Removed||note.kind==NoticeKind::Added))return true;
+            continue;
+        }
+        if(note.object==c.unstable_ref&&endpoint_type(note.type)){
+            const auto dir=(note.type&~uint32_t(kMIDIObjectType_ExternalMask))==kMIDIObjectType_Source?DM_INPUT:DM_OUTPUT;
+            if(dir==c.unstable_direction)return true;
+        }
+        if(!endpoint_type(note.type))for(const auto& item:c.inventory)if(item.physical.key==c.unstable_ref&&
+            item.physical.info.direction==c.unstable_direction&&affects(note,item))return true;
+    }
+    return false;
+}
 // Worker-only. Ingress epochs fence the snapshot; never turn a final scan
 // after unexplained history into proof of continuity.
 template<class Scan>
-dm_status reconcile_using(Core& c,bool explicit_refresh,dm_error* e,Scan&& read_inventory) noexcept {
+dm_status reconcile_using(Core& c,bool explicit_refresh,dm_error* e,Scan&& read_inventory,ScanEvidence* evidence=nullptr) noexcept {
     for(unsigned attempt=0;attempt<8;++attempt){
         uint64_t epoch;
         {
@@ -787,19 +842,50 @@ dm_status reconcile_using(Core& c,bool explicit_refresh,dm_error* e,Scan&& read_
             if(c.stopped)return DM_CLOSED;
             if(c.metadata_pending){*e=local_error(DM_HISTORY,"CoreMIDI main-thread metadata reconciliation pending");return DM_HISTORY;}
             if(c.observer_failed){*e=c.history_error;return DM_HISTORY;}
+            if(!c.valid)c.unstable=false;
             if(!c.valid&&!c.initial&&!explicit_refresh){c.dirty=false;c.notices.clear();*e=c.history_error;return DM_HISTORY;}
+            if(c.unstable){
+                const bool expired=timestamp()>=c.unstable_deadline;
+                if(!matching_history(c)){
+                    if(expired){
+                        invalidate(c,DM_HISTORY_LOST,c.unstable_error);c.notices.clear();c.dirty=false;c.unstable=false;
+                        *e=c.history_error;return DM_HISTORY;
+                    }
+                    *e=c.unstable_error;return DM_HISTORY;
+                }
+                // No retry without new native ingress, except at the one
+                // deadline when detailed evidence already supports a retry.
+                if(!expired&&c.ingress==c.unstable_epoch){*e=c.unstable_error;return DM_HISTORY;}
+            }
             epoch=c.ingress;
         }
         Candidates next{};
         dm_error failure{};
+        if(evidence)*evidence={};
         bool success=read_inventory(next,failure);
         std::lock_guard lock(c.mutex);
         if(c.stopped)return DM_CLOSED;
         if(c.metadata_pending){*e=local_error(DM_HISTORY,"CoreMIDI main-thread metadata reconciliation pending");return DM_HISTORY;}
         if(c.ingress!=epoch)continue;
         if(!success){
-            invalidate(c,DM_HISTORY_LOST,failure);c.dirty=false;c.notices.clear();*e=failure;return DM_HISTORY;
+            if(evidence&&evidence->unstable&&c.valid&&!c.initial&&
+                (!c.unstable||timestamp()<c.unstable_deadline)){
+                if(!c.unstable){
+                    c.unstable=true;c.unstable_deadline=timestamp()+HistoryGraceNs;
+                    c.unstable_ref=evidence->ref;c.unstable_direction=evidence->direction;
+                    c.unstable_error=failure;
+                }else if(c.unstable_ref!=evidence->ref||c.unstable_direction!=evidence->direction){
+                    // This retry was only admitted after matching history for
+                    // the preceding uncertainty. Extend to the newly failed
+                    // ref without extending the original bounded deadline or
+                    // discarding the detailed journal.
+                    c.unstable_ref=evidence->ref;c.unstable_direction=evidence->direction;c.unstable_error=failure;
+                }
+                c.unstable_epoch=c.ingress;c.dirty=true;signal(c);*e=failure;return DM_HISTORY;
+            }
+            invalidate(c,DM_HISTORY_LOST,failure);c.unstable=false;c.dirty=false;c.notices.clear();*e=failure;return DM_HISTORY;
         }
+        c.unstable=false;
         if(c.observer_failed){*e=c.history_error;return DM_HISTORY;}
         bool recovering=!c.valid||c.initial;
         if(!recovering){
@@ -865,10 +951,30 @@ dm_status reconcile_using(Core& c,bool explicit_refresh,dm_error* e,Scan&& read_
 }
 
 dm_status reconcile(Core& c,bool explicit_refresh,dm_error* e) noexcept {
-    return reconcile_using(c,explicit_refresh,e,scan);
+    ScanEvidence evidence{};
+    auto reader=[&](Candidates& out,dm_error& error) noexcept {return scan(out,error,evidence);};
+    return reconcile_using(c,explicit_refresh,e,reader,&evidence);
 }
 
-bool close_port(dm_context& ctx,size_t index) noexcept {
+// Injectable only at C++ compile-time for the controlled ownership fixture.
+// Production still calls the exact CoreMIDI APIs with no runtime test flag.
+struct CoreMidiPorts {
+    OSStatus input(MIDIClientRef client,MIDIPortRef* port,std::shared_ptr<Ticket> ticket) const noexcept {
+        return MIDIInputPortCreateWithProtocol(client,CFSTR("DQD.MIDI input"),kMIDIProtocol_1_0,port,
+            ^(const MIDIEventList* list,void* con){auto ticks=timestamp();ticket->receive(list,con,ticks);});
+    }
+    OSStatus connect(MIDIPortRef port,MIDIEndpointRef endpoint,void* tag) const noexcept {
+        return MIDIPortConnectSource(port,endpoint,tag);
+    }
+    OSStatus output(MIDIClientRef client,MIDIPortRef* port) const noexcept {
+        return MIDIOutputPortCreate(client,CFSTR("DQD.MIDI output"),port);
+    }
+    OSStatus disconnect(MIDIPortRef port,MIDIEndpointRef endpoint) const noexcept {
+        return MIDIPortDisconnectSource(port,endpoint);
+    }
+    OSStatus dispose(MIDIPortRef port) const noexcept {return MIDIPortDispose(port);}
+};
+template<class Ports> bool close_port_using(dm_context& ctx,size_t index,Ports& native) noexcept {
     auto& port=ctx.ports[index];
     if(!port.ref){port={};return true;}
     auto& c=*ctx.core;
@@ -880,12 +986,12 @@ bool close_port(dm_context& ctx,size_t index) noexcept {
     }
     dm_error error{};
     if(port.connected){
-        auto rc=MIDIPortDisconnectSource(port.ref,port.endpoint);
+        auto rc=native.disconnect(port.ref,port.endpoint);
         // The exact source may have disappeared; port disposal still required.
         if(rc&&!known_lost)error=os_error(rc,"MIDIPortDisconnectSource");
         port.connected=false;
     }
-    auto rc=MIDIPortDispose(port.ref);
+    auto rc=native.dispose(port.ref);
     if(rc){port.disposal_failed=true;error=os_error(rc,"MIDIPortDispose");}
     else port={};
     if(error.domain){
@@ -896,7 +1002,8 @@ bool close_port(dm_context& ctx,size_t index) noexcept {
     }
     return !rc;
 }
-void reclaim(dm_context& ctx) noexcept {
+bool close_port(dm_context& ctx,size_t index) noexcept {CoreMidiPorts native;return close_port_using(ctx,index,native);}
+template<class Ports> void reclaim_using(dm_context& ctx,Ports& native) noexcept {
     auto& c=*ctx.core;
     for(size_t i=0;i<c.routes.size();++i){
         bool closing=false;
@@ -908,14 +1015,15 @@ void reclaim(dm_context& ctx) noexcept {
         // Dispose once; if disposal fails, preserve the port for context
         // client teardown and fail closed. Never reuse its route slot.
         if(ctx.ports[i].disposal_failed)continue;
-        bool reclaimed=close_port(ctx,i);
+        bool reclaimed=close_port_using(ctx,i,native);
         std::lock_guard lock(c.mutex);
         auto& r=c.routes[i];r.pending=false;
         if(reclaimed&&r.abandoned)r={};
         signal(c);
     }
 }
-void open_pending(dm_context& ctx) noexcept {
+void reclaim(dm_context& ctx) noexcept {CoreMidiPorts native;reclaim_using(ctx,native);}
+template<class Ports> void open_pending_using(dm_context& ctx,Ports& native) noexcept {
     auto& c=*ctx.core;
     for(size_t i=0;i<c.routes.size();++i){
         uint64_t gen=0;unsigned group=0,dir=0;MIDIEndpointRef endpoint=0;
@@ -935,8 +1043,7 @@ void open_pending(dm_context& ctx) noexcept {
             if(!ticket)error=local_error(DM_CAPACITY,"CoreMIDI retained input block capacity");
             else {
                 port.ticket=ticket;
-                auto rc=MIDIInputPortCreateWithProtocol(ctx.client,CFSTR("DQD.MIDI input"),kMIDIProtocol_1_0,&port.ref,
-                    ^(const MIDIEventList* list,void* con){auto ticks=timestamp();ticket->receive(list,con,ticks);});
+                auto rc=native.input(ctx.client,&port.ref,ticket);
                 if(rc)error=os_error(rc,"MIDIInputPortCreateWithProtocol");
                 else if(!port.ref)error=local_error(DM_FAILED,"CoreMIDI input port returned zero ref");
                 else {
@@ -945,14 +1052,14 @@ void open_pending(dm_context& ctx) noexcept {
                         std::lock_guard lock(c.mutex);auto& r=c.routes[i];current=r.gen==gen&&!c.dirty&&can_publish(c,r);
                     }
                     if(current){
-                        rc=MIDIPortConnectSource(port.ref,endpoint,ticket.get());
+                        rc=native.connect(port.ref,endpoint,ticket.get());
                         if(rc)error=os_error(rc,"MIDIPortConnectSource");
                         else port.connected=true;
                     } else error=local_error(DM_STALE,"CoreMIDI input selection changed during port creation");
                 }
             }
         } else {
-            auto rc=MIDIOutputPortCreate(ctx.client,CFSTR("DQD.MIDI output"),&port.ref);
+            auto rc=native.output(ctx.client,&port.ref);
             if(rc)error=os_error(rc,"MIDIOutputPortCreate");
             else if(!port.ref)error=local_error(DM_FAILED,"CoreMIDI output port returned zero ref");
         }
@@ -965,17 +1072,46 @@ void open_pending(dm_context& ctx) noexcept {
         }
     }
 }
+void open_pending(dm_context& ctx) noexcept {CoreMidiPorts native;open_pending_using(ctx,native);}
+void schedule_history_deadline(Registry& r,Anchor* anchor,int64_t deadline) noexcept {
+    if(r.history_timer&&r.history_deadline==deadline)return;
+    if(r.history_timer){CFRunLoopTimerInvalidate(r.history_timer);CFRelease(r.history_timer);r.history_timer=nullptr;}
+    r.history_deadline=deadline;
+    if(!deadline||!anchor)return;
+    auto* state=&r;
+    const double seconds=double(std::max<int64_t>(1,deadline-timestamp()))/1000000000.0;
+    r.history_timer=CFRunLoopTimerCreateWithHandler(nullptr,CFAbsoluteTimeGetCurrent()+seconds,0,0,0,
+        ^(CFRunLoopTimerRef timer){
+            if(state->history_timer==timer){state->history_timer=nullptr;state->history_deadline=0;CFRelease(timer);}
+            anchor->kick();
+        });
+    if(r.history_timer)CFRunLoopAddTimer(CFRunLoopGetCurrent(),r.history_timer,kCFRunLoopDefaultMode);
+    else {
+        // A failed timer allocation cannot leave pending history forever.
+        std::lock_guard guard(r.mutex);
+        for(auto* ctx:r.contexts)if(ctx){auto& c=*ctx->core;std::lock_guard lock(c.mutex);
+            if(c.unstable){invalidate(c,DM_HISTORY_LOST,c.unstable_error);c.unstable=false;c.dirty=false;c.notices.clear();}
+        }
+        anchor->kick();
+    }
+}
 void service_contexts() noexcept {
     auto* r=registry();if(!r)return;
     std::array<dm_context*,ContextCapacity> list;
     {std::lock_guard lock(r->mutex);list=r->contexts;}
     // Registration and physical reclamation are serialized on this worker.
+    int64_t deadline=0;Anchor* anchor=nullptr;
     for(auto* ctx:list)if(ctx){
         auto& c=*ctx->core;bool dirty=false;
         {std::lock_guard lock(c.mutex);dirty=c.dirty&&!c.stopped&&!c.metadata_pending;}
         if(dirty){dm_error error{};(void)reconcile(c,false,&error);}
         reclaim(*ctx);open_pending(*ctx);reclaim(*ctx);
+        {std::lock_guard lock(c.mutex);
+         if(c.unstable&&c.valid&&!c.stopped&&!c.metadata_pending&&(!deadline||c.unstable_deadline<deadline)){
+            deadline=c.unstable_deadline;anchor=ctx->anchor;
+         }}
     }
+    schedule_history_deadline(*r,anchor,deadline);
 }
 enum class PrepPhase { Cold, Starting, AwaitingMain, MainExecuting, MainComplete, Ready, Failed };
 struct Preparation {
@@ -1118,7 +1254,7 @@ dm_status DM_CALL snapshot(dm_context* ctx,dm_snapshot* out,dm_endpoint* endpoin
     if(c.stopped)return DM_CLOSED;
     *out={c.revision,0,c.valid&&!c.dirty?1u:0u};
     if(!out->valid){
-        *e=c.history_error.domain?c.history_error:local_error(DM_HISTORY,c.metadata_pending?
+        *e=c.history_error.domain?c.history_error:c.unstable?c.unstable_error:local_error(DM_HISTORY,c.metadata_pending?
             "CoreMIDI main-thread metadata reconciliation pending":"CoreMIDI reconciliation pending");
         return DM_OK;
     }
@@ -1156,6 +1292,7 @@ dm_status DM_CALL publish(dm_context* ctx,uint64_t gen,dm_error* e) noexcept {
         return r->terminal.reason==DM_HISTORY_LOST||r->terminal.reason==DM_BACKEND_FAILURE?DM_HISTORY:DM_STALE;
     }
     if(c.metadata_pending){*e=local_error(DM_HISTORY,"CoreMIDI main-thread metadata reconciliation pending");return DM_HISTORY;}
+    if(c.unstable){*e=c.unstable_error;return DM_HISTORY;}
     if(c.dirty||r->pending)return DM_PENDING;
     if(!can_publish(c,*r))return DM_STALE;
     r->published=true;signal(c);return DM_OK;

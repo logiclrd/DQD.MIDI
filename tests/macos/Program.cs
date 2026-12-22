@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Runtime.Loader;
+using System.Runtime.CompilerServices;
 using DQD.MIDI;
 
 internal static class Program
@@ -413,6 +415,46 @@ internal static class Program
         Volatile.Read(ref late)?.Invoke();
         Check(!MidiContext.TryInitializeProcess(Post).IsInitialized&&!MidiContext.TryCreate().IsAvailable,"late/failed work cannot restore readiness");
     }
+    private sealed class CollectibleConsumer : AssemblyLoadContext
+    {
+        internal CollectibleConsumer():base(isCollectible:true){}
+        protected override nint LoadUnmanagedDll(string name)=>
+            name=="DQD.MIDI.Native"?LoadUnmanagedDllFromPath(Path.Combine(AppContext.BaseDirectory,"libDQD.MIDI.Native.dylib")):0;
+    }
+    private sealed class DispatchProbe
+    {
+        internal void PostWork(Action action)=>Post(action);
+    }
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference Alc,WeakReference Dispatcher) CollectiblePreparation()
+    {
+        var alc=new CollectibleConsumer();
+        var probe=new DispatchProbe();
+        var assembly=alc.LoadFromAssemblyPath(Path.Combine(AppContext.BaseDirectory,"DQD.MIDI.dll"));
+        var contextType=assembly.GetType("DQD.MIDI.MidiContext",throwOnError:true)!;
+        var preparation=contextType.GetMethod("TryInitializeProcess")!.Invoke(null,new object[]{(Action<Action>)probe.PostWork})!;
+        Check((bool)preparation.GetType().GetProperty("IsInitialized")!.GetValue(preparation)!,"collectible caller prepares native process");
+        var availability=contextType.GetMethod("TryCreate")!.Invoke(null,null)!;
+        var context=availability.GetType().GetProperty("Context")!.GetValue(availability) as IDisposable;
+        Check(context!=null,"collectible caller creates native context");
+        context!.Dispose();
+        var weak=(new WeakReference(alc),new WeakReference(probe));
+        alc.Unload();return weak;
+    }
+    private static void CollectibleSuite()
+    {
+        var task=Task.Run(CollectiblePreparation);Run(task);
+        var weak=task.Result;
+        var deadline=Stopwatch.StartNew();
+        while((weak.Alc.IsAlive||weak.Dispatcher.IsAlive)&&deadline.Elapsed<Timeout){
+            GC.Collect();GC.WaitForPendingFinalizers();GC.Collect();
+            Pump();Thread.Sleep(10);
+        }
+        Check(!weak.Dispatcher.IsAlive,"process preparation does not retain dispatcher target");
+        Check(!weak.Alc.IsAlive,"native process anchor does not root collectible managed context");
+        Check(MidiContext.TryInitializeProcess(_=>throw new Exception("already prepared by unloaded consumer")).IsInitialized,"same native image remains prepared across ALC unload");
+        using var fresh=Context();Check(fresh.GetInventory().IsAuthoritative,"ordinary native context after collectible unload");
+    }
     public static int Main(string[] args)
     {
         Console.WriteLine($"OS={RuntimeInformation.OSDescription}; process={RuntimeInformation.ProcessArchitecture}; runtime={RuntimeInformation.FrameworkDescription}; Stopwatch={Stopwatch.Frequency}");
@@ -421,7 +463,8 @@ internal static class Program
         mainMode=Marshal.ReadIntPtr(NativeLibrary.GetExport(cf,"kCFRunLoopDefaultMode"));
         Missing();
         string mode=args.Length>1?args[1]:"main";
-        if(mode is "wrong-thread" or "throw" or "late" or "throw-after-post"){
+        if(mode=="collectible")CollectibleSuite();
+        else if(mode is "wrong-thread" or "throw" or "late" or "throw-after-post"){
             if(OperatingSystem.IsMacOSVersionAtLeast(15))DispatchFailureSuite(mode);
             else Console.WriteLine("metadata API unavailable on older runtime; dispatcher failure not applicable");
         }else{

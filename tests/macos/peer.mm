@@ -162,6 +162,10 @@ int main(){
                         if(!endpoint.isEnabled||endpoint.functionBlocks.count!=2||!endpoint.MIDISource||!endpoint.MIDIDestination){
                             std::cout<<"UNAVAILABLE enabled endpoint did not expose two blocks and exact refs"<<std::endl;continue;
                         }
+                        for(MIDIUMPFunctionBlock* block in endpoint.functionBlocks)
+                            std::cerr<<"fixture block id="<<unsigned(block.functionBlockID)<<" direction="<<unsigned(block.direction)
+                                <<" first="<<unsigned(block.firstGroup)<<" span="<<unsigned(block.totalGroupsSpanned)
+                                <<" enabled="<<bool(block.isEnabled)<<" MIDI1="<<unsigned(block.MIDI1Info)<<std::endl;
                         std::cout<<"OK "<<endpoint.MIDISource<<" "<<endpoint.MIDIDestination<<std::endl;
                     }else std::cout<<"UNAVAILABLE metadata API unavailable"<<std::endl;
                     continue;

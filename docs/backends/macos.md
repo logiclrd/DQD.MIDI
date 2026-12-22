@@ -101,6 +101,43 @@ Event bursts and changed native epochs are reconciled within bounded
 work, not a private main-thread polling loop. Final real qualification
 of this revised path is required.
 
+The [Intel push job 157832561182](https://github.com/logiclrd/DQD.MIDI/actions/runs/51111444994/job/157832561182)
+on `737b0e349e4f6c5927a462e1362dbc9978b81c4c` reproduced the
+independent final removal race: OSStatus -50 from validation of an
+enumerated parentless ref during removal. The PR Intel job passed the
+same main suite and all 12 removal cycles. To handle a specifically
+unstable enumeration without inventing history, preserve the native
+dirty/admission gate and existing detailed journal, wait for matching
+native lifecycle evidence, then retry reconciliation. A one-shot private
+owner run-loop timer supplies a bounded one-second deadline only when
+there is actual unstable-enumeration evidence. No regular timer, polling
+or retry based on an equal final snapshot. If exact history does not
+arrive, invalidate with the original diagnostic; no stale operations
+cross the gate. Controlled tests cover positive matching history,
+unrelated events, and deadline loss without rescanning.
+
+The same push and [PR Intel job 157832611430](https://github.com/logiclrd/DQD.MIDI/actions/runs/51111460298/job/157832611430)
+passed the 358-assertion controlled ingress suite and the actual ownership
+overlap mode. Metadata mode progressed from the off-main failure to
+"Contradictory UMP function-block metadata". Exact per-block diagnostics
+(refs, ID, direction, first group, span, enable state and covered masks)
+and independent producer-side block descriptions are added for the next
+experiment. Do not treat this as evidence of correct useful metadata yet.
+
+The additional qualification uses compile-time controlled port operations
+in the same native open/reclaim state machines (pre-native cancel,
+loss during create/connect, after-connect prepublication loss, output
+acquisition, malformed capture, dispose failure without retry, retained
+ticket and no-route observer recovery). The production table has no test
+flag or runtime injection. A separate test executable compiled from the
+same production backend counts real registrations, ports, routes and
+callback tickets across 4 contexts and 200 opens against the independent
+peer. Native provider ticket retention after disposal is measured, not
+assumed zero. The actual managed consumer also overlaps read/send/close
+and context disposal, and tests collectible managed caller unloading and
+dispatcher collection. These tests are distinct from hosted production
+dylib and ordinary public API exchange.
+
 ## Historical first continuation (blocked at second architectural gate)
 
 The matched v2 ABI exposes an explicit process preparation entry. Negotiating
@@ -261,7 +298,7 @@ python3 tests/macos/cross_process.py build-macos/cross_process_loader \
     build-macos/libcross_process_observer.dylib build-macos/macos_peer
 dotnet build tests/macos/MacConsumer.csproj -c Release -o build-macos/consumer
 cp build-macos/libDQD.MIDI.Native.dylib build-macos/consumer/
-for mode in main offline metadata history ownership wrong-thread throw late throw-after-post; do
+for mode in main offline metadata history ownership collectible wrong-thread throw late throw-after-post; do
     dotnet build-macos/consumer/MacConsumer.dll build-macos/macos_peer "$mode"
 done
 ```

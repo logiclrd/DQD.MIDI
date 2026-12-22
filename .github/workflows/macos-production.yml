@@ -48,6 +48,9 @@ jobs:
           import subprocess
           subprocess.run(["python3", "tests/macos/cross_process.py", "build-macos/cross_process_loader", "build-macos/libcross_process_observer.dylib", "build-macos/macos_peer"], check=True, timeout=60)
           PY
+      - name: Actual independent peer resource ownership counts
+        run: |
+          python3 tests/macos/resource_peer.py build-macos/macos_peer build-macos/native_resources
       - name: Ordinary .NET consumer and independent native peer
         if: always() && !cancelled()
         run: |
@@ -57,7 +60,7 @@ jobs:
           python3 - <<'PY'
           import subprocess
           results = {}
-          for mode in ("main", "offline", "metadata", "history", "ownership", "wrong-thread", "throw", "late", "throw-after-post"):
+          for mode in ("main", "offline", "metadata", "history", "ownership", "collectible", "wrong-thread", "throw", "late", "throw-after-post"):
               print("B3 real consumer mode:", mode, flush=True)
               try:
                   results[mode] = subprocess.run(["dotnet", "build-macos/consumer/MacConsumer.dll", "build-macos/macos_peer", mode], timeout=180).returncode
