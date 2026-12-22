@@ -16,6 +16,8 @@
 #include <memory>
 #include <thread>
 #include <optional>
+#include <list>
+#include <future>
 
 using namespace dm_windows;
 using namespace winrt;
@@ -58,6 +60,7 @@ constexpr unsigned TicketCapacity=4096;
 std::atomic<unsigned> tickets{0};
 struct Ticket {
     std::weak_ptr<Core> core;
+    NativeAccessGate access;
     explicit Ticket(const std::shared_ptr<Core>& c):core(c) {
         auto n=tickets.fetch_add(1,std::memory_order_relaxed);
         if(n>=TicketCapacity){tickets.fetch_sub(1,std::memory_order_relaxed);throw std::bad_alloc();}
@@ -151,6 +154,7 @@ struct Ingress {
     }
 };
 void add_callback(const TicketPtr& t,unsigned dir,uint64_t epoch,DeviceInformation const& info) noexcept {
+    NativeAccess access(t->access);if(!access)return;
     Ingress g(t,dir,epoch);if(!g.active)return;
     try {
         auto id=info.Id();auto name=info.Name();bool is_enabled=info.IsEnabled();
@@ -160,6 +164,7 @@ void add_callback(const TicketPtr& t,unsigned dir,uint64_t epoch,DeviceInformati
     } catch(...){g.fail(caught("DeviceWatcher Added"));}
 }
 void update_callback(const TicketPtr& t,unsigned dir,uint64_t epoch,DeviceInformationUpdate const& item) noexcept {
+    NativeAccess access(t->access);if(!access)return;
     Ingress g(t,dir,epoch);if(!g.active)return;
     try {
         auto id=item.Id();auto props=item.Properties();
@@ -171,23 +176,26 @@ void update_callback(const TicketPtr& t,unsigned dir,uint64_t epoch,DeviceInform
     } catch(...){g.fail(caught("DeviceWatcher Updated delta"));}
 }
 void remove_callback(const TicketPtr& t,unsigned dir,uint64_t epoch,DeviceInformationUpdate const& item) noexcept {
+    NativeAccess access(t->access);if(!access)return;
     Ingress g(t,dir,epoch);if(!g.active)return;
     try {
         auto id=item.Id();g.apply([&](Core& c){removed(c,dir,std::wstring_view(id));});
     } catch(...){g.fail(caught("DeviceWatcher Removed"));}
 }
 void enumerated_callback(const TicketPtr& t,unsigned dir,uint64_t epoch) noexcept {
+    NativeAccess access(t->access);if(!access)return;
     Ingress g(t,dir,epoch);if(!g.active)return;
     g.apply([&](Core& c){if(c.enumerated[dir])lose(c,local_error(DM_HISTORY,"Repeated EnumerationCompleted"));
         else c.enumerated[dir]=true;});
 }
 void stopped_callback(const TicketPtr& t,unsigned dir,uint64_t epoch,DeviceWatcher const& sender) noexcept {
+    NativeAccess access(t->access);if(!access)return;
     // Status is queried outside the guard. Unexpected stop fences immediately.
     if(auto c=t->core.lock()){
         std::lock_guard lock(c->mutex);
         if(epoch!=c->epoch)return;
         if(!c->stop_requested[dir]&&!c->stopped)lose(*c,local_error(DM_HISTORY,"Unexpected DeviceWatcher Stopped"));
-    }
+    } else return;
     dm_error e{};bool ack=false;
     try {
         auto status=sender.Status();ack=status==DeviceWatcherStatus::Stopped||status==DeviceWatcherStatus::Aborted;
@@ -195,15 +203,22 @@ void stopped_callback(const TicketPtr& t,unsigned dir,uint64_t epoch,DeviceWatch
             status==DeviceWatcherStatus::Aborted?"DeviceWatcher Aborted":"Unexpected Stopped event status");
     } catch(...){e=caught("DeviceWatcher Stopped status");}
     if(auto c=t->core.lock()){
-        std::lock_guard lock(c->mutex);if(epoch!=c->epoch)return;
+        std::unique_lock lock(c->mutex);if(epoch!=c->epoch)return;
         c->stop_ack[dir]=ack;
         if(e.domain&&!c->stopped)lose(*c,e);
         kick(*c);
+#ifdef DM_WINDOWS_TEST_ONLY
+        if(c->test_stop_pause&&c->stop_ack[0]&&c->stop_ack[1]){
+            c->test_stop_reached=true;c->cv.notify_all();
+            c->cv.wait(lock,[&]{return !c->test_stop_pause;});
+        }
+#endif
     }
 }
 struct Watch {
     DeviceWatcher object{nullptr};
     event_token token[5]{};
+    std::array<TicketPtr,5> handlers{};
     unsigned registered=0;
     bool started=false;
     void start(const std::shared_ptr<Core>& c,OwnerFactories& factories,unsigned dir,uint64_t epoch) {
@@ -220,11 +235,16 @@ struct Watch {
 #ifdef DM_WINDOWS_TEST_ONLY
         test_owner_checkpoint(dir==DM_INPUT?"register input callbacks":"register output callbacks");
 #endif
-        token[0]=object.Added([t=ticket(c),dir,epoch](auto const&,DeviceInformation const& a) noexcept {add_callback(t,dir,epoch,a);});++registered;
-        token[1]=object.Updated([t=ticket(c),dir,epoch](auto const&,DeviceInformationUpdate const& a) noexcept {update_callback(t,dir,epoch,a);});++registered;
-        token[2]=object.Removed([t=ticket(c),dir,epoch](auto const&,DeviceInformationUpdate const& a) noexcept {remove_callback(t,dir,epoch,a);});++registered;
-        token[3]=object.EnumerationCompleted([t=ticket(c),dir,epoch](auto const&,auto const&) noexcept {enumerated_callback(t,dir,epoch);});++registered;
-        token[4]=object.Stopped([t=ticket(c),dir,epoch](DeviceWatcher const& sender,auto const&) noexcept {stopped_callback(t,dir,epoch,sender);});++registered;
+        handlers[0]=ticket(c);
+        token[0]=object.Added([t=handlers[0],dir,epoch](auto const&,DeviceInformation const& a) noexcept {add_callback(t,dir,epoch,a);});++registered;
+        handlers[1]=ticket(c);
+        token[1]=object.Updated([t=handlers[1],dir,epoch](auto const&,DeviceInformationUpdate const& a) noexcept {update_callback(t,dir,epoch,a);});++registered;
+        handlers[2]=ticket(c);
+        token[2]=object.Removed([t=handlers[2],dir,epoch](auto const&,DeviceInformationUpdate const& a) noexcept {remove_callback(t,dir,epoch,a);});++registered;
+        handlers[3]=ticket(c);
+        token[3]=object.EnumerationCompleted([t=handlers[3],dir,epoch](auto const&,auto const&) noexcept {enumerated_callback(t,dir,epoch);});++registered;
+        handlers[4]=ticket(c);
+        token[4]=object.Stopped([t=handlers[4],dir,epoch](DeviceWatcher const& sender,auto const&) noexcept {stopped_callback(t,dir,epoch,sender);});++registered;
 #ifdef DM_WINDOWS_TEST_ONLY
         test_owner_checkpoint(dir==DM_INPUT?"start input watcher":"start output watcher");
 #endif
@@ -233,6 +253,8 @@ struct Watch {
         test_owner_checkpoint(dir==DM_INPUT?"input Start returned":"output Start returned");
 #endif
     }
+    void seal() noexcept {for(auto& t:handlers)if(t)t->access.seal();}
+    void drain() noexcept {for(auto& t:handlers)if(t)t->access.drain();}
     dm_error revoke() noexcept {
         dm_error e{};
         if(object) {
@@ -252,7 +274,7 @@ struct Watch {
                 if(FAILED(hr)&&!e.domain)e=hr_error(hr,"revoke DeviceWatcher");
             }
         }
-        object=nullptr;registered=0;started=false;return e;
+        object=nullptr;handlers={};registered=0;started=false;return e;
     }
 };
 void route_error(const std::shared_ptr<Core>& c,uint64_t gen,dm_error e,uint32_t op) noexcept {
@@ -261,13 +283,14 @@ void route_error(const std::shared_ptr<Core>& c,uint64_t gen,dm_error e,uint32_t
 }
 void receive_callback(const TicketPtr& t,uint64_t gen,MidiMessageReceivedEventArgs const& arg) noexcept {
     int64_t ticks=timestamp(); // first action at entry, not IMidiMessage.Timestamp
+    NativeAccess access(t->access);if(!access)return;
     if(auto c=t->core.lock()){
         std::unique_lock lock(c->mutex);auto* r=route(*c,gen);
         if(!r||!r->published||r->terminal.reason||c->stopped)return;
 #ifdef DM_WINDOWS_TEST_ONLY
         if(c->test_receive_pause){
             c->test_receive_reached=true;c->cv.notify_all();
-            c->cv.wait(lock,[&]{return !c->test_receive_pause||c->stopped;});
+            c->cv.wait(lock,[&]{return !c->test_receive_pause;});
         }
 #endif
     } else return;
@@ -305,32 +328,115 @@ struct Request {
 };
 struct Completion {
     TicketPtr t;
-    std::mutex mutex;
-    bool notified=false, detached=false;
     explicit Completion(const std::shared_ptr<Core>& c):t(ticket(c)){}
-    // A detached, late provider completion owns cleanup of its own result.
-    // No operation references or cycles in the handler.
-    template<class T> void callback(IAsyncOperation<T> const& op,winrt::Windows::Foundation::AsyncStatus status) noexcept {
-        bool cleanup;
-        {std::lock_guard lock(mutex);notified=true;cleanup=detached;}
-        if(cleanup){
-            try {if(status==winrt::Windows::Foundation::AsyncStatus::Completed){auto port=op.GetResults();if(port)port.Close();}}
-            catch(...){} // context gone; no terminal can be rewritten
-            try{op.Close();}catch(...){}
-        } else if(auto c=t->core.lock()){std::lock_guard lock(c->mutex);kick(*c);}
-    }
-    bool detach() noexcept {
-        std::lock_guard lock(mutex);
-        if(notified)return false;
-        detached=true;return true;
+    // No native argument accesses in any completion, including after timeout.
+    // Status/results/Close belong exclusively to the current operation owner.
+    void callback() noexcept {
+        if(auto c=t->core.lock()){std::lock_guard lock(c->mutex);kick(*c);}
     }
 };
+// Only exceptional non-completing operations are transferred here. An
+// independent MTA owner exists until the last quarantined operation is done.
+// Queue entries retain their existing bounded operation ticket, not Core,
+// routes, watchers, factories or managed objects. Completion delegates never
+// call GetResults/Close. No permanent worker or MTA usage cookie.
+struct LateOpen {
+    IAsyncOperation<MidiInPort> input{nullptr};
+    IAsyncOperation<IMidiOutPort> output{nullptr};
+    std::shared_ptr<Completion> completion;
+};
+struct LateQueue {std::list<LateOpen> jobs;};
+std::mutex late_mutex;
+LateQueue* late_queue=nullptr; // owned by the active late-cleanup thread
+#ifdef DM_WINDOWS_TEST_ONLY
+std::atomic<unsigned> test_late_workers{0},test_late_cleaned{0};
+#endif
+
+template<class T> bool clean_late(IAsyncOperation<T>& op) noexcept {
+    if(!op)return true;
+    winrt::Windows::Foundation::AsyncStatus status;
+    try{status=op.Status();}
+    catch(const hresult_error& e){
+        // A closed operation no longer exposes a native result.
+        if(static_cast<HRESULT>(e.code())!=RO_E_CLOSED)return false;
+        op=nullptr;return true;
+    } catch(...){return false;}
+    if(status!=winrt::Windows::Foundation::AsyncStatus::Completed&&status!=winrt::Windows::Foundation::AsyncStatus::Canceled&&status!=winrt::Windows::Foundation::AsyncStatus::Error)return false;
+    // Terminal cancellation may still return a successful native port.
+    // Consume a successful result exactly once on this MTA, then Close.
+    // Any cleanup exception here is exceptional provider behavior: the
+    // original context already reported backend failure before transfer.
+    if(status==winrt::Windows::Foundation::AsyncStatus::Completed){
+        try{auto port=op.GetResults();if(port)port.Close();}catch(...){}
+    }
+    try{op.Close();}catch(...){}
+    op=nullptr;return true;
+}
+void late_owner(LateQueue* queue) noexcept {
+    std::list<LateOpen> work;
+    for(;;){
+        {
+            std::lock_guard lock(late_mutex);
+            work.splice(work.end(),queue->jobs);
+            if(work.empty()){
+                late_queue=nullptr;delete queue;return;
+            }
+        }
+        for(auto i=work.begin();i!=work.end();){
+            if(clean_late(i->input)&&clean_late(i->output)){
+#ifdef DM_WINDOWS_TEST_ONLY
+                ++test_late_cleaned;
+#endif
+                i=work.erase(i);
+            } else ++i;
+        }
+        if(!work.empty())std::this_thread::sleep_for(PendingPoll);
+    }
+}
+template<class T> bool transfer_late(IAsyncOperation<T>& op,const std::shared_ptr<Completion>& completion) noexcept {
+    // The issuing owner remains initialized while the separate owner starts.
+    // Both threads are in the process MTA: there is no apartment gap and no
+    // transfer across distinct apartments. Allocate before moving the op.
+    try {
+        std::list<LateOpen> job;
+        job.emplace_back();
+        job.front().completion=completion;
+        std::lock_guard lock(late_mutex);
+        if(!late_queue){
+            auto queue=std::make_unique<LateQueue>();
+            std::promise<HRESULT> ready;
+            auto started=ready.get_future();
+            std::thread worker([q=queue.get(),ready=std::move(ready)]() mutable {
+                {
+                    Apartment apartment;
+#ifdef DM_WINDOWS_TEST_ONLY
+                    if(SUCCEEDED(apartment.result))++test_late_workers;
+#endif
+                    ready.set_value(apartment.result);
+                    if(FAILED(apartment.result))return;
+                    late_owner(q);
+                } // balance COM only after releasing the final job and result
+#ifdef DM_WINDOWS_TEST_ONLY
+                --test_late_workers;
+#endif
+            });
+            if(FAILED(started.get())){worker.join();return false;}
+            late_queue=queue.release();
+            worker.detach();
+        }
+        if constexpr(std::is_same_v<T,MidiInPort>)job.front().input=std::move(op);
+        else job.front().output=std::move(op);
+        late_queue->jobs.splice(late_queue->jobs.end(),job);
+        return true;
+    }catch(...){return false;}
+}
 struct NativeRoute {
     uint64_t gen=0;
     hstring id;
     IAsyncOperation<MidiInPort> in_op{nullptr};
     IAsyncOperation<IMidiOutPort> out_op{nullptr};
     std::shared_ptr<Completion> completion;
+    TicketPtr receive;
     bool cancel_requested=false,registered=false;
     Clock::time_point cancel_deadline{};
     MidiInPort input{nullptr};
@@ -400,6 +506,14 @@ void stop_watchers(dm_context& ctx) noexcept {
     // Epoch is advanced before revoking tokens, so a late old callback cannot
     // affect subsequent fresh observations. No COM calls under the guard.
     {std::lock_guard lock(c.mutex);++c.epoch;c.ingress={};}
+    for(auto& w:ctx.watchers)w.seal();
+#ifdef DM_WINDOWS_TEST_ONLY
+    {std::lock_guard lock(c.mutex);c.test_stop_draining=true;c.cv.notify_all();}
+#endif
+    // A Stopped notification may itself still be using native arguments.
+    // Never revoke/release these objects or leave the apartment until all
+    // admitted argument accesses have finished, including on timeout.
+    for(auto& w:ctx.watchers)w.drain();
     for(auto& w:ctx.watchers)cleanup_failure(c,w.revoke());
 }
 bool start_watchers(dm_context& ctx,OwnerFactories& factories,bool recovery) noexcept {
@@ -469,9 +583,8 @@ void close_port(dm_context& ctx,NativeRoute& n) noexcept {
         cleanup_failure(*ctx.state,e);
     }
 }
-template<class T> void install_completion(const std::shared_ptr<Core>& c,NativeRoute& n,IAsyncOperation<T> const& op) {
-    n.completion=std::make_shared<Completion>(c);
-    op.Completed([p=n.completion](IAsyncOperation<T> const& a,winrt::Windows::Foundation::AsyncStatus status) noexcept {p->callback(a,status);});
+template<class T> void install_completion(NativeRoute& n,IAsyncOperation<T> const& op) {
+    op.Completed([p=n.completion](IAsyncOperation<T> const&,winrt::Windows::Foundation::AsyncStatus) noexcept {p->callback();});
 }
 void issue_open(dm_context& ctx,OwnerFactories& factories,size_t i) noexcept {
     auto& c=*ctx.state;auto& n=ctx.native[i];uint64_t gen=0;
@@ -493,14 +606,16 @@ void issue_open(dm_context& ctx,OwnerFactories& factories,size_t i) noexcept {
             if(r.gen!=gen||!usable(c,r)||!can_publish(c,r))return;
             n.gen=gen;n.id=std::move(selected);
         }
+        // Reserve the bounded operation/late-cleanup ticket before any native issue.
+        n.completion=std::make_shared<Completion>(ctx.state);
         if(dir==DM_INPUT){
             n.in_op=factories.in().FromIdAsync(n.id);
             if(!n.in_op)throw local_error(DM_FAILED,"Input FromIdAsync returned null operation");
-            install_completion(ctx.state,n,n.in_op);
+            install_completion(n,n.in_op);
         } else {
             n.out_op=factories.out().FromIdAsync(n.id);
             if(!n.out_op)throw local_error(DM_FAILED,"Output FromIdAsync returned null operation");
-            install_completion(ctx.state,n,n.out_op);
+            install_completion(n,n.out_op);
         }
         test_barrier(ctx,TestPhase::AfterIssue);
     } catch(...){
@@ -510,40 +625,44 @@ void issue_open(dm_context& ctx,OwnerFactories& factories,size_t i) noexcept {
 template<class T> bool check_completion(dm_context& ctx,NativeRoute& n,IAsyncOperation<T>& op,T& port) noexcept {
     if(!op)return false;
     bool dead=!alive(*ctx.state,n.gen);
-    try {
-        if(dead&&!n.cancel_requested) {
-            n.cancel_requested=true;n.cancel_deadline=Clock::now()+CancelTimeout;
-            try {op.Cancel();}catch(...){route_error(ctx.state,n.gen,caught("cancel FromIdAsync"),DM_OP_BACKEND);}
+    if(dead&&!n.cancel_requested) {
+        n.cancel_requested=true;n.cancel_deadline=Clock::now()+CancelTimeout;
+        try {op.Cancel();}catch(...){route_error(ctx.state,n.gen,caught("cancel FromIdAsync"),DM_OP_BACKEND);}
+    }
+    winrt::Windows::Foundation::AsyncStatus status=winrt::Windows::Foundation::AsyncStatus::Started;
+    bool known=false;
+    try{status=op.Status();known=true;}
+    catch(const hresult_error& e){
+        route_error(ctx.state,n.gen,hr_error(static_cast<HRESULT>(e.code()),"FromIdAsync status"),DM_OP_BACKEND);
+        if(static_cast<HRESULT>(e.code())==RO_E_CLOSED){op=nullptr;n.completion.reset();return true;}
+    }catch(...){route_error(ctx.state,n.gen,caught("FromIdAsync status"),DM_OP_BACKEND);}
+    const bool terminal_status=known&&(status==winrt::Windows::Foundation::AsyncStatus::Completed||status==winrt::Windows::Foundation::AsyncStatus::Canceled||status==winrt::Windows::Foundation::AsyncStatus::Error);
+    if(!terminal_status){
+        if(known&&status!=winrt::Windows::Foundation::AsyncStatus::Started)
+            route_error(ctx.state,n.gen,local_error(DM_FAILED,"Unexpected FromIdAsync status"),DM_OP_BACKEND);
+        if(dead&&n.cancel_requested&&Clock::now()>=n.cancel_deadline){
+            cleanup_failure(*ctx.state,local_error(DM_FAILED,"FromIdAsync cancellation completion timeout"));
+            // Do not Close a nonterminal operation, release the last MTA
+            // apartment underneath it, or let a detached callback do native
+            // work. Transfer exclusive ownership to a separate MTA.
+            if(transfer_late(op,n.completion)){n.completion.reset();return true;}
+            // Even inability to start the exceptional cleanup owner cannot
+            // justify unsafe teardown. Remain on this owner and retry.
+            n.cancel_deadline=Clock::now()+CancelTimeout;
         }
-        auto status=op.Status();
-        if(status==winrt::Windows::Foundation::AsyncStatus::Started) {
-            if(dead&&n.cancel_requested&&Clock::now()>=n.cancel_deadline) {
-                // Report a provider's non-completion, never retain the context
-                // or a worker indefinitely. The bounded delegate, if installed,
-                // closes a late result itself. This path is not a qualified
-                // normal cancellation and requires investigation if observed.
-                if(n.completion&&!n.completion->detach()) {
-                    cleanup_failure(*ctx.state,local_error(DM_FAILED,"FromIdAsync completion/status contradiction"));
-                    // A terminal notification with a perpetually Started status is
-                    // not a usable result. No provider-owned result is accessed.
-                    op=nullptr;n.completion.reset();return true;
-                }
-                cleanup_failure(*ctx.state,local_error(DM_FAILED,"FromIdAsync cancellation completion timeout"));
-                op=nullptr;n.completion.reset();return true;
-            }
-            return false;
-        }
+        return false;
+    }
+    try{
         if(status==winrt::Windows::Foundation::AsyncStatus::Completed){
             port=op.GetResults();
             if(!port)route_error(ctx.state,n.gen,local_error(DM_FAILED,"FromIdAsync completed with null port"),DM_OP_BACKEND);
-        } else if(status==winrt::Windows::Foundation::AsyncStatus::Canceled||status==winrt::Windows::Foundation::AsyncStatus::Error) {
-            // Preserve the returned HRESULT; don't invent one for status-only failure.
+        }else{
             auto hr=op.ErrorCode();
             dm_error e=hr.value<0?hr_error(hr.value,"FromIdAsync completion"):
                 local_error(DM_FAILED,status==winrt::Windows::Foundation::AsyncStatus::Canceled?"FromIdAsync canceled":"FromIdAsync Error without failure HRESULT");
             route_error(ctx.state,n.gen,e,DM_OP_BACKEND);
-        } else route_error(ctx.state,n.gen,local_error(DM_FAILED,"Unexpected FromIdAsync status"),DM_OP_BACKEND);
-    } catch(...){route_error(ctx.state,n.gen,caught("FromIdAsync status/results"),DM_OP_BACKEND);}
+        }
+    }catch(...){route_error(ctx.state,n.gen,caught("FromIdAsync results"),DM_OP_BACKEND);}
     try{op.Close();}catch(...){route_error(ctx.state,n.gen,caught("close FromIdAsync operation"),DM_OP_BACKEND);}
     op=nullptr;n.completion.reset();return true;
 }
@@ -567,7 +686,8 @@ constexpr bool result_mismatch=false;
                 if(result_mismatch||n.input.DeviceId()!=n.id)route_error(ctx.state,n.gen,local_error(DM_FAILED,"Input DeviceId mismatch"),DM_OP_BACKEND);
                 else {
                     // The callback carries generation, not the NativeRoute address.
-                    n.token=n.input.MessageReceived([t=ticket(ctx.state),gen=n.gen](auto const&,MidiMessageReceivedEventArgs const& a) noexcept {
+                    n.receive=ticket(ctx.state);
+                    n.token=n.input.MessageReceived([t=n.receive,gen=n.gen](auto const&,MidiMessageReceivedEventArgs const& a) noexcept {
                         receive_callback(t,gen,a);
                     });n.registered=true;
                 }
@@ -614,16 +734,28 @@ void send_one(dm_context& ctx,OwnerFactories& factories,size_t i) noexcept {
     }
     std::lock_guard lock(c.mutex);ctx.sends[i]=nullptr;finish(c,*request,status,e);
 }
-void reclaim(dm_context& ctx,size_t i) noexcept {
+bool reclaim(dm_context& ctx,size_t i) noexcept {
     auto& c=*ctx.state;auto& n=ctx.native[i];bool dead;
     {
         std::lock_guard lock(c.mutex);auto& r=c.routes[i];
         dead=c.stopped||!r.gen||r.terminal.reason||r.abandoned;
     }
-    if(!dead||n.pending())return;
+    if(!dead||n.pending())return false;
+    if(n.receive){
+        n.receive->access.seal();
+        if(!n.receive->access.idle()){
+#ifdef DM_WINDOWS_TEST_ONLY
+            {std::lock_guard lock(c.mutex);c.test_receive_draining=true;c.cv.notify_all();}
+#endif
+            // Keep servicing other routes while this retired callback finishes.
+            // The owner uses PendingPoll until the gate is drained.
+            return true;
+        }
+    }
     if(n.gen){close_port(ctx,n);n=NativeRoute{};}
     std::lock_guard lock(c.mutex);auto& r=c.routes[i];
     if(r.gen&&r.abandoned&&!ctx.sends[i]){r={};signal(c);}
+    return false;
 }
 void refresh_owner(dm_context& ctx,OwnerFactories& factories,Request& request) noexcept {
     auto& c=*ctx.state;bool needs_recovery;
@@ -684,13 +816,16 @@ void owner(dm_context& ctx) noexcept {
             if(!stop)issue_open(ctx,factories,i);
             finish_open(ctx,ctx.native[i]);
             send_one(ctx,factories,i);
-            reclaim(ctx,i);
+            pending|=reclaim(ctx,i);
             pending|=ctx.native[i].pending();
         }
         bool valid;
         {std::lock_guard lock(c.mutex);stop=c.stopped;valid=c.valid;}
         if((stop||!valid)&&(ctx.watchers[0].object||ctx.watchers[1].object))stop_watchers(ctx);
-        if(stop&&!pending)break;
+        // Shutdown may have arrived after an earlier slot was visited.
+        // Revisit until *all* native ownership has actually been reclaimed.
+        if(stop&&!pending&&std::none_of(ctx.native.begin(),ctx.native.end(),
+            [](auto const& n){return n.gen!=0;}))break;
         std::unique_lock lock(c.mutex);
         if(pending)c.cv.wait_for(lock,PendingPoll,[&]{return c.work!=version;});
         else c.cv.wait(lock,[&]{return c.work!=version;});

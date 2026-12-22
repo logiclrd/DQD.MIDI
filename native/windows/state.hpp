@@ -4,6 +4,7 @@
 #include <string_view>
 #include <cstdio>
 #include <algorithm>
+#include <atomic>
 
 namespace dm_windows {
 using namespace dm_policy;
@@ -31,6 +32,40 @@ inline void utf8(uint8_t* out,uint32_t& used,std::wstring_view text) noexcept {
         std::memcpy(out+used,b,n);used+=n;
     }
 }
+// A registration owns this gate independently of the native object and Core.
+// Seal prohibits new provider accesses; idle means every admitted native
+// access (including temporary projected object Releases) has returned.
+class NativeAccessGate {
+    static constexpr uint64_t Sealed=uint64_t{1}<<63;
+    std::atomic<uint64_t> state{0};
+public:
+    bool enter() noexcept {
+        auto value=state.load(std::memory_order_acquire);
+        while(!(value&Sealed)){
+            if(state.compare_exchange_weak(value,value+1,std::memory_order_acq_rel))return true;
+        }
+        return false;
+    }
+    void leave() noexcept {
+        if(state.fetch_sub(1,std::memory_order_acq_rel)==(Sealed|1))state.notify_all();
+    }
+    void seal() noexcept {state.fetch_or(Sealed,std::memory_order_acq_rel);}
+    bool idle() const noexcept {return (state.load(std::memory_order_acquire)&~Sealed)==0;}
+    bool sealed() const noexcept {return (state.load(std::memory_order_acquire)&Sealed)!=0;}
+    void drain() noexcept {
+        // Caller must seal first. Never await with a Core lock held.
+        auto value=state.load(std::memory_order_acquire);
+        while(value!=Sealed){state.wait(value,std::memory_order_acquire);value=state.load(std::memory_order_acquire);}
+    }
+};
+struct NativeAccess {
+    NativeAccessGate* gate;
+    explicit NativeAccess(NativeAccessGate& g) noexcept:gate(g.enter()?&g:nullptr){}
+    ~NativeAccess(){if(gate)gate->leave();}
+    NativeAccess(const NativeAccess&)=delete;
+    NativeAccess& operator=(const NativeAccess&)=delete;
+    explicit operator bool() const noexcept {return gate!=nullptr;}
+};
 struct Identity {
     uint64_t key=0;
     unsigned direction=0;
@@ -48,7 +83,8 @@ struct Core : State<DataCapacity,ControlCapacity> {
     std::array<bool,2> ingress{}, enumerated{}, stop_requested{}, stop_ack{};
     dm_error cleanup_error{};
 #ifdef DM_WINDOWS_TEST_ONLY
-    bool test_receive_pause=false, test_receive_reached=false;
+    bool test_receive_pause=false, test_receive_reached=false, test_receive_draining=false;
+    bool test_stop_pause=false, test_stop_reached=false, test_stop_draining=false;
 #endif
 };
 inline void kick(Core& c) noexcept {++c.work;signal(c);}

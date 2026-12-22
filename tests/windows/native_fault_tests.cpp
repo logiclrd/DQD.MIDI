@@ -161,7 +161,17 @@ void callback_model() {
     check(r->terminal.reason==DM_ROUTE_FAILURE&&r->terminal.error.code==E_ACCESSDENIED,"late callback and first error");
     *r={};receive_callback(t,generation,null_event);
     check(!route(*c,generation),"released generation cannot revive");
+    // Passing null projected arguments is deliberate: any native method call
+    // in these expired/sealed paths would fault, rather than merely reject data.
+    DeviceWatcher null_watcher{nullptr};
+    t->access.seal();
+    stopped_callback(t,DM_INPUT,c->epoch,null_watcher);
+    auto expired=ticket(c);
+    auto completion=std::make_shared<Completion>(c);
     c.reset();receive_callback(t,generation,null_event);
+    stopped_callback(expired,DM_INPUT,0,null_watcher);
+    completion->callback();
+    check(expired->core.expired()&&completion->t->core.expired(),"expired Stopped/completion callbacks are native-free");
     check(t->core.expired(),"late delegate does not pin context state");
     t.reset();
 }
@@ -228,7 +238,7 @@ void actual_receive_close(Context& ctx,const std::string& name,const FixtureIds&
     auto& c=ctx.core();auto selected=select_id(ctx,ids.input,DM_INPUT);auto gen=begin_selected(ctx,selected);
     publish_selected(ctx,gen);
     WinmmSender source(name);
-    {std::lock_guard lock(c.mutex);c.test_receive_pause=true;c.test_receive_reached=false;}
+    {std::lock_guard lock(c.mutex);c.test_receive_pause=true;c.test_receive_reached=false;c.test_receive_draining=false;}
     MMRESULT result=MMSYSERR_ERROR;
     std::thread sender([&]{result=midiOutShortMsg(source.output,0x34c0);});
     try{
@@ -236,6 +246,12 @@ void actual_receive_close(Context& ctx,const std::string& name,const FixtureIds&
         dm_terminal t{};close_route(ctx.ptr,gen,&t);check(t.reason==DM_CLOSE,"logical close while real callback paused");
         dm_message b{};check(read(ctx.ptr,gen,&b)==DM_TERMINAL,"read fenced before revocation");
         release(ctx.ptr,gen);
+        until(*ctx.ptr,[&]{return c.test_receive_draining;},"owner did not defer native close");
+        {
+            std::lock_guard lock(c.mutex);
+            check(route(c,gen)!=nullptr,"admitted callback prevents physical reclamation");
+        }
+        dm_error e{};check(refresh(ctx.ptr,&e)==DM_OK,"owner services independent refresh during deferred close");
     }catch(...){
         {std::lock_guard lock(c.mutex);c.test_receive_pause=false;c.cv.notify_all();}
         sender.join();throw;
@@ -246,7 +262,74 @@ void actual_receive_close(Context& ctx,const std::string& name,const FixtureIds&
     auto fresh=begin_selected(ctx,selected);publish_selected(ctx,fresh);
     dm_message b{};check(read(ctx.ptr,fresh,&b)==DM_EMPTY,"old callback not delivered to fresh generation");
     release(ctx.ptr,fresh);reclaimed(ctx,fresh);
-    std::cout<<"B2-T7: PASS actual virtual receive callback paused across logical close, generation reclaimed\n";
+    std::cout<<"B2-T7: PASS actual virtual receive callback paused across logical close, native drain, independent owner refresh, generation reclaimed\n";
+}
+void actual_receive_shutdown(const std::string& name,const FixtureIds& ids){
+    Context ctx;
+    auto& c=ctx.core();auto gen=begin_selected(ctx,select_id(ctx,ids.input,DM_INPUT));
+    publish_selected(ctx,gen);
+    WinmmSender source(name);
+    {std::lock_guard lock(c.mutex);c.test_receive_pause=true;}
+    MMRESULT result=MMSYSERR_ERROR;
+    std::thread sender([&]{result=midiOutShortMsg(source.output,0x34c0);});
+    try {
+        until(*ctx.ptr,[&]{return c.test_receive_reached;},"receive shutdown barrier");
+        shutdown(ctx.ptr);
+        until(*ctx.ptr,[&]{return c.test_receive_draining;},"shutdown deferred for admitted receive");
+        {std::lock_guard lock(c.mutex);check(!c.worker_finished,"shutdown cannot finish while native receive is admitted");}
+    }catch(...){
+        {std::lock_guard lock(c.mutex);c.test_receive_pause=false;c.cv.notify_all();}
+        sender.join();throw;
+    }
+    {std::lock_guard lock(c.mutex);c.test_receive_pause=false;c.cv.notify_all();}
+    sender.join();check(result==MMSYSERR_NOERROR,"WinMM stimulus for shutdown");
+    ctx.verify_shutdown();
+    std::cout<<"B2-T7: PASS real receive admitted during shutdown, owner drains before apartment teardown\n";
+}
+void actual_stop_drain(){
+    Context ctx;auto& c=ctx.core();
+    {std::lock_guard lock(c.mutex);c.test_stop_pause=true;}
+    shutdown(ctx.ptr);
+    try{
+        until(*ctx.ptr,[&]{return c.test_stop_reached&&c.test_stop_draining;},"actual Stopped callback drain barrier");
+        {std::lock_guard lock(c.mutex);check(!c.worker_finished&&c.stop_ack[0]&&c.stop_ack[1],"Stopped ack does not imply argument access drained");}
+    }catch(...){
+        {std::lock_guard lock(c.mutex);c.test_stop_pause=false;c.cv.notify_all();}
+        throw;
+    }
+    {std::lock_guard lock(c.mutex);c.test_stop_pause=false;c.cv.notify_all();}
+    ctx.verify_shutdown();
+    std::cout<<"B2-T7: PASS actual Stopped acknowledgment precedes native access drain\n";
+}
+
+// A controlled projected operation, not an OS MIDI FromIdAsync timeout.
+// This verifies transfer of exclusive operation ownership and MTA continuity
+// across release of the original apartment even without a virtual fixture.
+IAsyncOperation<MidiInPort> delayed_model(HANDLE ready){
+    co_await winrt::resume_on_signal(ready);
+    co_return MidiInPort{nullptr};
+}
+void late_cleanup_model(){
+    winrt::handle ready{CreateEventW(nullptr,TRUE,FALSE,nullptr)};
+    check(bool(ready),"create late operation barrier");
+    auto before=test_late_cleaned.load();
+    {
+        Apartment issuing;
+        check(SUCCEEDED(issuing.result),"initialize original test MTA");
+        auto core=std::shared_ptr<Core>(new Core);
+        auto completion=std::make_shared<Completion>(core);
+        auto op=delayed_model(ready.get());
+        op.Completed([p=completion](auto const&,auto) noexcept {p->callback();});
+        check(transfer_late(op,completion)&&!op,"handoff exclusive operation ownership to other MTA");
+        core.reset();
+        check(completion->t->core.expired(),"late owner does not retain Core");
+    }
+    check(test_late_workers.load()==1&&test_late_cleaned.load()==before,"late owner remains while issuing MTA is gone and result is pending");
+    check(SetEvent(ready.get())!=FALSE,"allow controlled operation completion");
+    const auto deadline=Clock::now()+std::chrono::seconds(20);
+    while(test_late_workers.load()&&Clock::now()<deadline)std::this_thread::sleep_for(PendingPoll);
+    check(!test_late_workers.load()&&test_late_cleaned.load()==before+1,"late result consumed and separate MTA released");
+    std::cout<<"B2-T6: PASS modeled delayed operation, MTA handoff and eventual cleanup\n";
 }
 void actual_pending(Context& ctx,const FixtureIds& ids) {
     auto& c=ctx.core();auto selected=select_id(ctx,ids.input,DM_INPUT);
@@ -324,6 +407,7 @@ int main(int argc,char** argv) {
         check(argc==1||argc==3,"usage: windows_native_fault_tests [fixture-name exact-id-file]");
         dm_api api{};check(dqd_midi_get_api(DM_VERSION,sizeof(api),&api)==DM_OK&&api.flags==1,"test-only table");
         callback_model();
+        late_cleanup_model();
         std::cout<<"B2-T7: PASS late generation and expired weak core (modeled error/callback)\n";
         std::cout<<"Native fault checkpoint: inject partial watcher startup failure\n";
         test_partial_start=true;dm_context* failed=nullptr;dm_error e{};
@@ -348,6 +432,7 @@ int main(int argc,char** argv) {
             if(argc==3){
                 const auto ids=load_fixture_ids(argv[2]);
                 actual_receive_close(ctx,argv[1],ids);
+                actual_receive_shutdown(argv[1],ids);
                 actual_pending(ctx,ids);
                 // A separate context has the real fixture name, not the injected replacement label.
                 Context pending;
@@ -362,6 +447,7 @@ int main(int argc,char** argv) {
             ctx.verify_shutdown();
             std::cout<<"Native fault checkpoint: destroy joined context\n";
         }
+        actual_stop_drain();
         // Exercise the last-owner teardown/recreate boundary repeatedly on
         // the native-only caller, without relying on a .NET caller COM apartment
         // or keeping an MTA anchor alive between independent sessions.

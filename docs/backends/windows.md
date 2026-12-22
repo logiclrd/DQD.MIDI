@@ -74,7 +74,7 @@ production backend change is made based on an unlocalized crash.
   operations and watcher registrations. Delegate closures keep a bounded
   ticket with a weak reference to a separately allocated state core and an
   immutable epoch/generation, never a raw context or reusable route slot.
-  No global context, port, worker or application callback is retained.
+  No global context, port, worker or application callback is retained during ordinary operation/teardown. The separately authorized exceptional late-operation cleanup is described below.
   Provider-held tickets count against a process-wide explicit cap of 4096;
   a provider failing to release ownership is not treated as normal operation
   or hidden by unlimited new tickets.
@@ -141,24 +141,54 @@ loss detection is claimed when WinRT offers no indication.
 
 Owner reclaims terminal port objects independently of managed data/topology
 drain. Retire under guard first; revoked handlers still safely reject
-provisional, released or terminal generations. Pending operation cancellation
-requests native Cancel, handles completion/status/error and explicitly closes
-any returned candidate. Watcher Stop and acknowledgment/revocation occur
-outside the state lock; old epoch fenced before revoke. Documented
-DeviceWatcher Stopped semantics do not guarantee MIDI handler revocation
-quiescence. DLL residency plus weak generation tickets is intended to make
-late handlers safe even after context destruction. The controlled x64 callback-close test and measured bounded-ticket recovery
-passed; native provider callback cessation is not guaranteed or inferred.
+provisional, released or terminal generations. DLL image pinning only ensures
+our callback instructions remain mapped. It does not pin activated WinRT
+providers, guarantee their lifetime or keep COM initialized.
 
-Startup enumeration timeout is 20 s, Stopped and canceled-operation completion
-timeouts 10 s. A provider failing to complete cancellation is diagnosed as
-backend failure, does not keep the context or worker indefinitely; an installed
-late completion delegate attempts to close a late result independently.
-If registration itself fails, the worker still polls/cancels the native
-operation. An observed timeout, contradictory status, failure to revoke or
-indefinite native call requires investigation, not a qualified normal path.
-These bounds apply to our waits, not an assertion that the OS synchronously
-returns from arbitrary native COM methods within a hard limit.
+Every event registration now carries a small native-access gate in its bounded
+ticket. A callback admits itself before examining WinRT arguments and retains
+that admission until its projected objects and exception handling are finished.
+Late callbacks on sealed tickets cannot touch WinRT, even if their provider
+delayed invocation beyond teardown. Logical generation/epoch guards remain
+separate: an admitted callback cannot publish retired data or revive topology.
+Physical input close seals the gate and defers reclamation while an admitted
+callback remains, allowing the owner to continue servicing other routes.
+Watcher stop requests and both Stopped acknowledgments precede sealing and
+draining the old watcher gates; all drains and actual token revocation take place
+outside the Core mutex, before releasing watchers/ports and leaving the owner
+apartment. An acknowledgment by itself does not establish callback quiescence.
+An expired weak Core in Stopped also returns without querying the sender.
+No callback invokes application/managed code.
+
+Pending operation cancellation requests native Cancel and the issuing owner
+queries status, consumes a finished result (including a late successful port),
+closes unpublished candidates and closes the completed operation. Completion
+delegates only notify the weak Core; they never call native methods.
+Startup enumeration timeout is 20 s; Stopped and canceled-operation completion
+timeouts are 10 s. After a canceled operation exceeds that deadline (including
+persistent unknown status), diagnose backend failure and transfer exclusive
+ownership to a separate **exception-only MTA cleanup owner**. Its MTA initializes
+before the issuing owner relinquishes the operation, and stays initialized until
+all quarantined operations reach a known terminal status and results/operations
+are released. The sole shared temporary owner polls pending jobs every 25 ms;
+it holds only operation references and existing bounded tickets (4096 total
+provider-held/operation/event tickets), no live context, route, endpoint map,
+factory cache, managed state or permanently running worker in the normal case.
+This also works when completion registration failed. COM/provider lifetime may
+intentionally remain indefinitely if a quarantined provider never finishes,
+as expressly authorized; normal contexts and their ordinary owners can still
+be destroyed. If the exceptional owner cannot initialize or be allocated,
+the original worker must retain the operation and retry rather than release
+unsafe native infrastructure. After transfer a later native cleanup exception
+cannot replace the already reported backend failure.
+
+The deadlines diagnose provider failures, not a promise that an arbitrary
+synchronous native method returns. A stuck already-admitted native access must
+not be bypassed by uninitializing its apartment or releasing its objects.
+Actual provider-side callback cessation is not proven by these gates. The
+controlled tests distinguish actual Stopped/receive barriers from a modeled
+delayed projected operation used to exercise exclusive late-cleanup transfer;
+no actual provider noncompletion is claimed.
 
 ## Reproducible qualification
 

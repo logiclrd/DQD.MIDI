@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <thread>
 using namespace dm_windows;
 static unsigned assertions;
 static void check(bool value,const char* description) {
@@ -93,8 +94,25 @@ static void capacity() {
     auto& dead=tcore.routes[0];auto old=dead.gen;retire(dead,DM_CLOSE);dead={};
     auto& fresh=open(tcore,id,false);check(fresh.gen!=old&&!route(tcore,old),"reuse never aliases old generation");
 }
+static void gate_model(){
+    NativeAccessGate gate;
+    std::atomic<bool> entered{false},release{false};
+    std::thread callback([&]{
+        NativeAccess access(gate);
+        entered.store(bool(access));entered.notify_one();
+        release.wait(false);
+    });
+    entered.wait(false);
+    gate.seal();
+    check(gate.sealed()&&!gate.idle(),"retired gate preserves admitted native access");
+    NativeAccess late(gate);
+    check(!late,"sealed gate rejects provider access");
+    release.store(true);release.notify_one();
+    gate.drain();callback.join();
+    check(gate.idle()&&!gate.enter(),"drained gate remains sealed");
+}
 int main() {
-    topology();capacity();
+    topology();capacity();gate_model();
     uint8_t out[DM_TEXT]{};uint32_t used=DM_TEXT-3;
     utf8(out,used,L"\U0001f3b5");
     check(used==DM_TEXT-3,"never split UTF-8 scalar");
