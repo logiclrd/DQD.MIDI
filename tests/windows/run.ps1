@@ -4,6 +4,7 @@ param(
     [string]$FixtureA = '',
     [string]$FixtureB = '',
     [switch]$Interactive,
+    [ValidateRange(1,10)][int]$NativeTestRepeats = 1,
     [string]$Output = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -22,7 +23,21 @@ try {
     Run dotnet @('--info')
     Run cmake @('-S',"$root/native/windows",'-B',"$build/native",'-A',$Architecture)
     Run cmake @('--build',"$build/native",'--config','Release','--parallel')
-    Run ctest @('--test-dir',"$build/native",'-C','Release','--output-on-failure','--verbose')
+    $testStart = Get-Date
+    try {
+        # Repeat to expose intermittent native faults, never retry a failure
+        # until it passes. Capture any available Application Error record.
+        Run ctest @('--test-dir',"$build/native",'-C','Release','--output-on-failure','--verbose','--repeat',"until-fail:$NativeTestRepeats")
+    } catch {
+        Write-Host 'Native CTest failed; querying recent Windows Application Error reports.'
+        try {
+            $events = @(Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=$testStart; Id=1000,1001} -ErrorAction SilentlyContinue |
+                Where-Object {$_.Message -match 'windows_native_fault_tests\.exe|windows_policy_tests\.exe'})
+            if ($events.Count) {$events | Format-List TimeCreated,ProviderName,Id,Message | Out-String | Write-Host}
+            else {Write-Host 'No matching Windows Application Error/WER event available.'}
+        } catch {Write-Host "Application Error lookup unavailable: $_"}
+        throw
+    }
     $native = "$build/native/Release"
     $dll = "$native/DQD.MIDI.Native.dll"
     # PE header machine test, independent of compiler or host report.

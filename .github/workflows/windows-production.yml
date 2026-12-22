@@ -27,7 +27,7 @@ jobs:
       - name: Build, ABI/export checks, native fault tests and neutral consumer
         shell: pwsh
         run: |
-          & ./tests/windows/run.ps1 -Architecture ${{ matrix.arch }} -Output windows-product *>&1 | Tee-Object windows-production.log
+          & ./tests/windows/run.ps1 -Architecture ${{ matrix.arch }} -NativeTestRepeats 3 -Output windows-product *>&1 | Tee-Object windows-production.log
           if (!$?) { throw 'Windows qualification failed' }
           'Native WinRT virtual traffic not executed on CI; requires explicitly selected virtual fixture.' >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4

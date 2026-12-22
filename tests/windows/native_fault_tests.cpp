@@ -26,7 +26,9 @@ struct Context {
     ~Context(){if(ptr)destroy(ptr);}
     Core& core(){return *ptr->state;}
     void verify_shutdown(){
+        std::cout<<"Native fault checkpoint: request shutdown and join owner\n";
         shutdown(ptr);ptr->worker.join();
+        std::cout<<"Native fault checkpoint: owner joined\n";
         auto& c=core();
         check(c.worker_finished,"owner joined");
         check(c.stop_ack[0]&&c.stop_ack[1],"actual Stopped acknowledgments");
@@ -123,6 +125,7 @@ void callback_model() {
 void actual_observer_recovery(Context& ctx){
     auto& c=ctx.core();uint64_t epoch;uint64_t old_presence=0;
     auto old_ticket=ticket(ctx.ptr->state);
+    std::cout<<"Native fault checkpoint: request unexpected input watcher Stop\n";
     {
         std::lock_guard lock(c.mutex);epoch=c.epoch;
         for(auto& o:c.observed)if(o.key){old_presence=o.info.presence;break;}
@@ -131,7 +134,9 @@ void actual_observer_recovery(Context& ctx){
     until(*ctx.ptr,[&]{return !c.valid;},"actual unexpected Stopped did not invalidate");
     dm_error e{};dm_snapshot snap{};std::array<dm_endpoint,DM_MAX_ENDPOINTS> endpoints{};
     check(snapshot(ctx.ptr,&snap,endpoints.data(),DM_MAX_ENDPOINTS,&e)==DM_OK&&!snap.valid&&!snap.count&&e.domain,"nonauthoritative inventory diagnostic without active route");
+    std::cout<<"Native fault checkpoint: unexpected stop observed; refresh owner\n";
     check(refresh(ctx.ptr,&e)==DM_OK,"explicit reobserver");
+    std::cout<<"Native fault checkpoint: reobserver returned\n";
     check(snapshot(ctx.ptr,&snap,endpoints.data(),DM_MAX_ENDPOINTS,&e)==DM_OK&&snap.valid,"authoritative reobserver");
     {
         std::lock_guard lock(c.mutex);
@@ -263,16 +268,25 @@ void actual_pending(Context& ctx,const FixtureIds& ids) {
 }
 }
 int main(int argc,char** argv) {
+    // CTest pipes stdout: without flushing, a crash could discard all evidence
+    // of which test phase completed. Only the test/command thread emits traces.
+    std::cout<<std::unitbuf;
+    std::cerr<<std::unitbuf;
     try {
+        std::cout<<"Native fault checkpoint: begin test process\n";
         check(argc==1||argc==3,"usage: windows_native_fault_tests [fixture-name exact-id-file]");
         dm_api api{};check(dqd_midi_get_api(DM_VERSION,sizeof(api),&api)==DM_OK&&api.flags==1,"test-only table");
         callback_model();
         std::cout<<"B2-T7: PASS late generation and expired weak core (modeled error/callback)\n";
+        std::cout<<"Native fault checkpoint: inject partial watcher startup failure\n";
         test_partial_start=true;dm_context* failed=nullptr;dm_error e{};
         check(create(&failed,&e)!=DM_OK&&!failed,"partial start fails");
+        std::cout<<"Native fault checkpoint: partial startup failure returned\n";
         check(e.domain==DM_DOMAIN_HRESULT&&e.code==E_ACCESSDENIED,"injected startup HRESULT preserved");
         {
+            std::cout<<"Native fault checkpoint: create ordinary context\n";
             Context ctx;
+            std::cout<<"Native fault checkpoint: ordinary context created\n";
             actual_observer_recovery(ctx);
             std::cout<<"B2-T1: PASS injected partial start and fresh actual watcher create\n";
             if(argc==3){
@@ -290,6 +304,7 @@ int main(int argc,char** argv) {
             }
             else std::cout<<"B2-T6: UNEXERCISED (no explicitly selected virtual fixture)\n";
             ctx.verify_shutdown();
+            std::cout<<"Native fault checkpoint: destroy joined context\n";
         }
         std::cout<<"native fault tests PASS; assertions="<<assertions<<"; provider-held tickets at exit="<<tickets.load()<<"\n";
         return 0;

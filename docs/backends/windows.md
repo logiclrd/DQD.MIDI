@@ -1,12 +1,39 @@
 # Windows classic WinRT MIDI transport (B2 production implementation)
 
-**Qualification status:** initial native Windows x64 build and unpackaged
-activation passed on Server 2025 (26100, .NET 10.0.16, SDK 26100, MSVC
-19.52). Subsequent qualification additions and real desktop virtual MIDI
-exchange remain to be run on the revised commit. Portable policy tests
-passed on the Linux x64 implementation executor (1,268 assertions), as did
-the common native ABI regression (14,270 assertions); this is
-not compilation of WinRT code or evidence of Windows activation or I/O.
+**Qualification status:** actual x64 and ARM64 native builds and neutral,
+unpackaged activation have passed on Windows Server 2025 (26100) and Windows
+11 ARM64 (26200), respectively, with .NET 10.0.16, Windows SDK 10.0.26100.0
+and MSVC 19.52.37032. Portable policy tests passed on the Linux x64 executor
+(1,268 assertions), as did the common native ABI regression (14,270 assertions).
+All six common contract RIDs and Linux x64/ARM64 build/load/codec CI passed;
+no new actual ALSA exchange on CI (sequencer unavailable).
+
+**Real Windows x64 desktop qualification:** commit `34e283809c09d750ca12c019da1024b0fdfb9e43`,
+Windows 10 build 19045, .NET 10.0.16, unpackaged status 15700, QPC frequency
+10 MHz, isolated loopMIDI fixtures (provider version not reported).
+The ordinary consumer completed 1,380 assertions and the separate test-only
+native fault executable completed 224. Both exact WinRT directional IDs were
+reused after removal and recreation; fresh selection worked, old input/output
+holders and tokens remained fenced, held topology history contained removal
+and upsert for both directions, and B remained operational. Actual all-seven
+family independent input/output and asymmetric/time/overload cases passed.
+100 open/receive/close cycles took 233 ms, process handles 412 to 402 and
+threads 39 to 39 (process measurements, not proof of provider resource
+quiescence). Native fault tests passed actual watcher stop/reobserver, real
+receive callback paused across close, and real asynchronous issue/result
+boundaries with controlled null/mismatch/HRESULT, retirement, cancellation and
+shutdown. Injected cases are not observed OS errors or real overlapping
+provider loss. Owner was actual MTA and acknowledged Stopped for both watchers;
+provider-held ticket count reached zero at final process checkpoint.
+
+**Remaining automated issue:** ARM64 native fault CTest on workflow
+[50955992978](https://github.com/logiclrd/DQD.MIDI/actions/runs/50955992978)
+segfaulted once after successful build and policy tests, before the buffered
+test executable emitted any checkpoint. Previous ARM64 qualification passed;
+the failure is unexplained, not classified as runner-only. Test-only immediate
+phase logging, Windows Application Error/WER diagnostics and three CI
+iterations (stop on failure) are added to investigate recurrence. No
+production backend change is made based on an unlocalized crash.
 
 ## Architecture and deployment
 
@@ -111,8 +138,8 @@ any returned candidate. Watcher Stop and acknowledgment/revocation occur
 outside the state lock; old epoch fenced before revoke. Documented
 DeviceWatcher Stopped semantics do not guarantee MIDI handler revocation
 quiescence. DLL residency plus weak generation tickets is intended to make
-late handlers safe even after context destruction. Native calls and provider
-callback cessation still need real qualification.
+late handlers safe even after context destruction. The controlled x64 callback-close test and measured bounded-ticket recovery
+passed; native provider callback cessation is not guaranteed or inferred.
 
 Startup enumeration timeout is 20 s, Stopped and canceled-operation completion
 timeouts 10 s. A provider failing to complete cancellation is diagnosed as
@@ -182,10 +209,9 @@ checks machine/dependencies/export, test-only state and partial-start fault
 tests, neutral unpackaged activation with no explicit caller init and STA, and
 recreate. A CI smoke success is not a virtual exchange result.
 
-Remaining gates: native build/load on both actual architectures; real desktop
-x64 I/O and fixture topology; fault and lifetime coverage, including actual
-pending-operation cancellation and provider retained-ticket/resource observations;
-six-RID common-core and Linux regression. ARM64 I/O and physical/provider
-coverage if unavailable remain explicitly deferred; no claim of qualified
-callback cessation or physical order/latency. Broader qualification and
-NuGet packaging are not part of B2.
+Native build/load, real x64 I/O and topology, controlled fault/lifetime
+coverage, common-core and Linux build/load regression have passed as listed
+above. The intermittent ARM64 fault-test crash is under investigation.
+ARM64 I/O, physical/provider coverage and broader resource measurements remain
+deferred; no claim of qualified callback cessation or physical order/latency.
+Broader qualification and NuGet packaging are not part of B2.
