@@ -15,6 +15,7 @@ struct AnchorHooks {
     void (*notify)(const MIDINotification*) noexcept;
     void (*service)() noexcept;
     void (*lost)(dm_error) noexcept;
+    dm_status (*initialize)(dm_error*) noexcept=nullptr;
 };
 
 dm_error local_error(dm_status status,const char* stage) noexcept;
@@ -50,13 +51,14 @@ class Anchor final {
     void fail(dm_error) noexcept;
     bool submit(Job&) noexcept;
 public:
-    explicit Anchor(AnchorHooks hooks) noexcept : hooks_(hooks) {}
+    explicit Anchor(AnchorHooks hooks) : hooks_(hooks) {}
     Anchor(const Anchor&)=delete;
     Anchor& operator=(const Anchor&)=delete;
     // Only called by the serialized preparation entry. The image address
     // must be an address inside the dynamic library (not a caller thunk).
     dm_status start(const void* image_address,dm_error*) noexcept;
     dm_status status(dm_error*) noexcept;
+    void fail_closed(dm_error e) noexcept {fail(e);if(hooks_.lost)hooks_.lost(e);}
     bool attempted_native_activation() noexcept;
     // Destroy only an anchor that never reached CoreMIDI. No initialized
     // or partially activated CoreMIDI infrastructure is disposed/recreated.

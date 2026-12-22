@@ -27,11 +27,15 @@ jobs:
           for hdr in MIDIUMPCI.h MIDIUMPMutableEndpoint.h MIDIUMPMutableFunctionBlock.h; do
             if test -f "$headers/$hdr"; then cat "$headers/$hdr"; else echo "Missing $hdr"; fi
           done
-      - name: Build native anchor fixture with warnings as errors
+      - name: Build native backend and anchor fixture with warnings as errors
         run: |
           cmake -S native/macos -B build-macos -DCMAKE_BUILD_TYPE=Release
           cmake --build build-macos --config Release
           file build-macos/libb3_anchor_fixture.dylib build-macos/anchor_tests
           otool -L build-macos/libb3_anchor_fixture.dylib
-      - name: Run native anchor and portable protocol qualification
+          file build-macos/libDQD.MIDI.Native.dylib
+          otool -L build-macos/libDQD.MIDI.Native.dylib
+          exports=$(nm -gjU build-macos/libDQD.MIDI.Native.dylib)
+          test "$exports" = "_dqd_midi_get_api"
+      - name: Run native production ABI, anchor and portable protocol qualification
         run: ctest --test-dir build-macos -C Release --output-on-failure -V

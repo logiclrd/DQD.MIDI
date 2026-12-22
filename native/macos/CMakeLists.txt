@@ -26,3 +26,18 @@ add_test(NAME native_anchor_residency COMMAND anchor_tests $<TARGET_FILE:b3_anch
 set_tests_properties(native_anchor_residency PROPERTIES TIMEOUT 60)
 add_test(NAME portable_protocol COMMAND protocol_tests)
 set_tests_properties(portable_protocol PROPERTIES TIMEOUT 15)
+
+add_library(DQD.MIDI.Native SHARED anchor.mm backend.mm)
+target_include_directories(DQD.MIDI.Native PRIVATE ../include .)
+target_compile_definitions(DQD.MIDI.Native PRIVATE DM_BUILD=1)
+target_compile_options(DQD.MIDI.Native PRIVATE -fblocks -fobjc-arc)
+target_link_libraries(DQD.MIDI.Native PRIVATE "${COREMIDI}" "${COREFOUNDATION}" "${FOUNDATION}" Threads::Threads)
+target_link_options(DQD.MIDI.Native PRIVATE "LINKER:-exported_symbol,_dqd_midi_get_api")
+set_target_properties(DQD.MIDI.Native PROPERTIES
+    OBJCXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN TRUE
+    INSTALL_NAME_DIR "@rpath" BUILD_WITH_INSTALL_NAME_DIR TRUE)
+add_executable(production_smoke ../../tests/macos/production_smoke.cpp)
+target_include_directories(production_smoke PRIVATE ../include)
+target_link_libraries(production_smoke PRIVATE Threads::Threads)
+add_test(NAME production_raw_smoke COMMAND production_smoke $<TARGET_FILE:DQD.MIDI.Native>)
+set_tests_properties(production_raw_smoke PROPERTIES TIMEOUT 60)

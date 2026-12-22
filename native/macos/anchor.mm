@@ -91,6 +91,11 @@ void Anchor::run() noexcept {
                 if(self->hooks_.notify)self->hooks_.notify(note);
             });
             if(rc)fail(os_error(rc,"MIDIClientCreateWithBlock (process anchor)"));
+            else if(!client_)fail(local_error(DM_FAILED,"CoreMIDI anchor returned no client"));
+            else if(hooks_.initialize) {
+                dm_error e{};
+                if(hooks_.initialize(&e)!=DM_OK)fail(e);
+            }
             // If native initialization partially activated CoreMIDI, never
             // destroy/recreate last infrastructure to retry; service the
             // anchor's loop for the lifetime of this failed process state.
@@ -173,7 +178,8 @@ dm_status prepare_process(AnchorHooks hooks,const void* address,dm_error* e) noe
     if(!p){*e=local_error(DM_FAILED,"allocate CoreMIDI process state");return DM_FAILED;}
     std::lock_guard lock(p->mutex);
     if(p->anchor)return p->anchor->status(e);
-    auto* anchor=new(std::nothrow) Anchor(hooks);
+    Anchor* anchor=nullptr;
+    try {anchor=new Anchor(hooks);}catch(...) {}
     if(!anchor){*e=local_error(DM_FAILED,"allocate CoreMIDI anchor");return DM_FAILED;}
     auto result=anchor->start(address,e);
     if(result==DM_OK||anchor->attempted_native_activation())p->anchor=anchor;
