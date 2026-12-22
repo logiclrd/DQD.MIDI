@@ -5,13 +5,6 @@
 #include "protocol.hpp"
 #include "../common/policy.hpp"
 #include <Foundation/Foundation.h>
-#include <AvailabilityMacros.h>
-#if __has_include(<CoreMIDI/MIDIUMPEndpointManager.h>)
-#import <CoreMIDI/MIDIUMPEndpointManager.h>
-#import <CoreMIDI/MIDIUMPEndpoint.h>
-#import <CoreMIDI/MIDIUMPFunctionBlock.h>
-#define DM_HAS_UMP_METADATA 1
-#endif
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -222,87 +215,15 @@ void infrastructure_lost(dm_error e) noexcept {
     }
 }
 
-#ifdef DM_HAS_UMP_METADATA
-// API availability is weak-guarded; no mandatory 15.0 runtime dependency.
-void metadata_notice(NSNotification* note) noexcept {
-    @autoreleasepool {
-        if(@available(macOS 15.0,*)){
-            @try {
-                MIDIUMPEndpoint* endpoint=note.userInfo[MIDIUMPEndpointObjectKey];
-                if(!endpoint){
-                    MIDIUMPFunctionBlock* block=note.userInfo[MIDIUMPFunctionBlockObjectKey];
-                    endpoint=block.UMPEndpoint;
-                }
-                if(!endpoint){ingress({NoticeKind::Invalid});return;}
-                auto source=endpoint.MIDISource,destination=endpoint.MIDIDestination;
-                if(!source&&!destination){ingress({NoticeKind::Invalid});return;}
-                if(source)ingress({NoticeKind::Group,source,0,kMIDIObjectType_Source});
-                if(destination)ingress({NoticeKind::Group,destination,0,kMIDIObjectType_Destination});
-            } @catch(NSException* exception) {(void)exception;ingress({NoticeKind::Invalid});}
-        }
-    }
-}
-#endif
+// B3 checkpoint: MIDIUMPEndpointManager requires the process main
+// thread for cache updates and interaction. The ratified headless host
+// contract cannot meet that requirement. Do not activate this optional
+// subsystem on the private worker while Arc Direction resolves the gate.
+// Unknown group support in this draft is an incomplete implementation,
+// not a relaxation of B3's discovery/history requirements.
 dm_status initialize_observer(dm_error* error) noexcept {
     if(!registry()){*error=local_error(DM_FAILED,"allocate CoreMIDI registration registry");return DM_FAILED;}
-#ifdef DM_HAS_UMP_METADATA
-    if(@available(macOS 15.0,*)){
-        @try {
-            auto* center=[NSNotificationCenter defaultCenter];
-            for(NSString* name in @[MIDIUMPEndpointWasAddedNotification,MIDIUMPEndpointWasRemovedNotification,
-                MIDIUMPEndpointWasUpdatedNotification,MIDIUMPFunctionBlockWasUpdatedNotification]){
-                // Process-owned registrations; center retains the block.
-                // No object captures, no per-context registrations.
-                if(![center addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification* n){metadata_notice(n);}]){
-                    *error=local_error(DM_FAILED,"register CoreMIDI UMP metadata observer");return DM_FAILED;
-                }
-            }
-            // Instantiate the process manager only after CoreMIDI anchor
-            // initialized, and after installing the notification observers.
-            if(!MIDIUMPEndpointManager.sharedInstance){
-                *error=local_error(DM_FAILED,"initialize CoreMIDI UMP endpoint manager");return DM_FAILED;
-            }
-        } @catch(NSException* exception) {(void)exception;*error=local_error(DM_FAILED,"initialize CoreMIDI UMP metadata observer");return DM_FAILED;}
-    }
-#endif
     return DM_OK;
-}
-bool metadata(Candidate& p,dm_error& error) noexcept {
-    p.physical.info.addressable=65535;
-#ifdef DM_HAS_UMP_METADATA
-    if(@available(macOS 15.0,*)){
-        @try {
-            MIDIUMPEndpoint* found=nil;
-            auto* endpoints=MIDIUMPEndpointManager.sharedInstance.UMPEndpoints;
-            if(endpoints.count>1024) return true; // untrusted/incomplete cache
-            for(MIDIUMPEndpoint* e in endpoints){
-                if((p.physical.info.direction==DM_INPUT?e.MIDISource:e.MIDIDestination)!=p.physical.key)continue;
-                if(found)return true; // ambiguous exact-ref association
-                found=e;
-            }
-            if(!found)return true;
-            auto* blocks=found.functionBlocks;
-            if(blocks.count>32)return true;
-            GroupKnowledge knowledge{};
-            for(MIDIUMPFunctionBlock* block in blocks){
-                // Function-block direction is from the endpoint's perspective:
-                // remote output => app input, remote input => app output.
-                knowledge.add(unsigned(block.direction),unsigned(block.firstGroup),
-                    unsigned(block.totalGroupsSpanned),block.isEnabled,
-                    p.physical.info.direction==DM_INPUT?2u:1u);
-            }
-            // The discovered cache may be incomplete; no unsupported
-            // complement is inferred merely from a static-block declaration.
-            p.physical.info.supported=knowledge.supported;
-            p.physical.info.unsupported=knowledge.unsupported;
-        } @catch(NSException* exception) {(void)exception;
-            error=local_error(DM_HISTORY,"read CoreMIDI UMP endpoint metadata");return false;
-        }
-    }
-#else
-    (void)error;
-#endif
-    return true;
 }
 bool integer(MIDIObjectRef object,CFStringRef property,SInt32& value,dm_error& e) noexcept {
     value=0;
@@ -365,7 +286,10 @@ bool scan(Candidates& out,dm_error& e) noexcept {
                 for(size_t j=0;j<used;++j)if(out[j].physical.key==ref&&out[j].physical.info.direction==dir){
                     e=local_error(DM_HISTORY,"Duplicate ref during CoreMIDI enumeration");return false;
                 }
-                if(!label(ref,item.physical.info,e)||!metadata(item,e))return false;
+                if(!label(ref,item.physical.info,e))return false;
+                item.physical.info.addressable=65535; // backend UMP encoding capability only
+                // No supported source of trustworthy function-block metadata
+                // is established under the headless contract at this checkpoint.
                 out[used++]=item;
             }
             if(count!=(dir==DM_INPUT?MIDIGetNumberOfSources():MIDIGetNumberOfDestinations())){
@@ -386,7 +310,8 @@ bool same_metadata(const dm_endpoint& a,const dm_endpoint& b) noexcept {
 }
 // Worker-only. Ingress epochs fence the snapshot; never turn a final scan
 // after unexplained history into proof of continuity.
-dm_status reconcile(Core& c,bool explicit_refresh,dm_error* e) noexcept {
+template<class Scan>
+dm_status reconcile_using(Core& c,bool explicit_refresh,dm_error* e,Scan&& read_inventory) noexcept {
     for(unsigned attempt=0;attempt<8;++attempt){
         uint64_t epoch;
         {
@@ -398,7 +323,7 @@ dm_status reconcile(Core& c,bool explicit_refresh,dm_error* e) noexcept {
         }
         Candidates next{};
         dm_error failure{};
-        bool success=scan(next,failure);
+        bool success=read_inventory(next,failure);
         std::lock_guard lock(c.mutex);
         if(c.stopped)return DM_CLOSED;
         if(c.ingress!=epoch)continue;
@@ -464,6 +389,10 @@ dm_status reconcile(Core& c,bool explicit_refresh,dm_error* e) noexcept {
     std::lock_guard lock(c.mutex);
     invalidate(c,DM_HISTORY_LOST,local_error(DM_HISTORY,"CoreMIDI reconciliation did not stabilize"));
     c.dirty=false;c.notices.clear();*e=c.history_error;return DM_HISTORY;
+}
+
+dm_status reconcile(Core& c,bool explicit_refresh,dm_error* e) noexcept {
+    return reconcile_using(c,explicit_refresh,e,scan);
 }
 
 bool close_port(dm_context& ctx,size_t index) noexcept {

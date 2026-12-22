@@ -61,5 +61,41 @@ int main() {
     std::weak_ptr<Core> weak=ctx.core;ctx.core.reset();CHECK(weak.expired());
     ticket->receive(&list,ticket.get(),126);next->receive(&list,next.get(),127);
     ticket.reset();next.reset();CHECK(tickets==0);
+    // Exercise the actual reconciliation algorithm with an exact synthetic
+    // enumeration source. No impossible refs passed to CoreMIDI.
+    dm_context model{};model.core=std::make_shared<Core>();model.core->anchor=&not_started;
+    auto& m=*model.core;CHECK(register_context(model));
+    Candidates snapshot{};snapshot[0]=a;snapshot[1]=b;
+    const auto read_inventory=[&](Candidates& result,dm_error&) noexcept {result=snapshot;return true;};
+    dm_error e{};
+    CHECK(reconcile_using(m,true,&e,read_inventory)==DM_OK&&m.valid&&!m.initial);
+    auto original=observed(m,11,DM_INPUT)->info;
+    auto unaffected=observed(m,12,DM_INPUT)->info;
+    auto old_route=published(m,observed(m,11,DM_INPUT),3);
+    auto still_same=published(m,observed(m,12,DM_INPUT),3);
+    ingress({NoticeKind::Label,11,0,kMIDIObjectType_Source});
+    ingress({NoticeKind::Setup});
+    snapshot[0].physical.info.name[0]='Y';snapshot[0].physical.info.name_length=1;
+    CHECK(reconcile_using(m,false,&e,read_inventory)==DM_OK&&m.valid&&!m.dirty);
+    CHECK(observed(m,11,DM_INPUT)->info.presence==original.presence&&observed(m,12,DM_INPUT)->info.presence==unaffected.presence);
+    CHECK(!route(m,old_route)->terminal.reason&&!route(m,still_same)->terminal.reason);
+    ingress({NoticeKind::Setup}); // equal final scan is not evidence of continuity
+    CHECK(reconcile_using(m,false,&e,read_inventory)==DM_HISTORY&&!m.valid&&m.invalidation&&e.domain);
+    CHECK(!observed(m,11,DM_INPUT)&&route(m,old_route)->terminal.reason==DM_HISTORY_LOST&&route(m,still_same)->terminal.reason==DM_HISTORY_LOST);
+    CHECK(reconcile_using(m,false,&e,read_inventory)==DM_HISTORY&&!m.valid);
+    CHECK(reconcile_using(m,true,&e,read_inventory)==DM_OK&&m.valid);
+    CHECK(observed(m,11,DM_INPUT)->info.presence!=original.presence&&observed(m,12,DM_INPUT)->info.presence!=unaffected.presence);
+    CHECK(reserve(m,original.presence,original.selection[3],DM_INPUT,3,&rejected)==DM_STALE);
+    CHECK(m.invalidation&&m.lost.kind==DM_INVALIDATED);dm_change record{};
+    CHECK(m.changes.pop(record)&&record.kind==DM_RECOVERED);
+    auto ref_before=observed(m,11,DM_INPUT)->info;
+    auto route_before=published(m,observed(m,11,DM_INPUT),3);
+    // Same numeric ref with an observed Remove/Add must not continue.
+    ingress({NoticeKind::Removed,11,51,kMIDIObjectType_Source});
+    ingress({NoticeKind::Added,11,51,kMIDIObjectType_Source});
+    ingress({NoticeKind::Setup});
+    CHECK(reconcile_using(m,false,&e,read_inventory)==DM_OK&&m.valid);
+    CHECK(observed(m,11,DM_INPUT)->info.presence!=ref_before.presence&&route(m,route_before)->terminal.reason==DM_ROUTE_LOST);
+    unregister_context(model);
     std::printf("B3 controlled native policy/capture owner PASS: %u assertions; no native MIDI traffic or late-provider occurrence claimed\n",assertions);
 }

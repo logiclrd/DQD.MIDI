@@ -30,7 +30,7 @@ A future OS may deliver notifications even before servicing that loop
 (exit 0); this does not broaden the supported contract. The serviced prior
 owner remains a positive control.
 
-## Implementation in the continuation (qualification in progress)
+## Implementation in the continuation (blocked at second architectural gate)
 
 The matched v2 ABI exposes an explicit process preparation entry. Negotiating
 the table and an unprepared raw context creation perform no CoreMIDI call or
@@ -46,8 +46,9 @@ external-host compliance. Safe pre-activation failure can reclaim the
 unstarted worker/image reference; post-activation failure is fail-closed
 without disposing/recreating the last infrastructure. Source wakeups and
 serialized stack-owned commands, not polling, drive the production worker.
-The retained anchor and guarded optional UMP manager registrations hold no
-disposed logical context registrations, ports, or caller data.
+The retained anchor holds no disposed logical context registrations, ports,
+or caller data. The experimental UMP manager integration is disabled at the
+checkpoint below; no main-thread metadata registration is made.
 
 Each logical context has its own CoreMIDI client and common native authority.
 The anchor fans copied notification facts into bounded per-context journals
@@ -68,14 +69,16 @@ are required production qualification, **not yet claimed** by this design.
 The backend uses protocol-1 UMP on exact group 0–15 routes, with dedicated
 ports per generation, publication guard and two-/three-byte MIDI values.
 Group addressability is 16-bit independent of support knowledge. The
-optional macOS 15 SDK manager is weak/runtime guarded; association uses exact
-directional refs. Valid nonoverlapping enabled blocks report positive support,
-explicit disabled ranges report unsupported, and the uncovered complement
-remains unknown (cache completeness is not assumed even for static blocks).
-Directions are interpreted relative to the remote function block. Actual
-runtime directional mapping, ambiguous metadata histories, completeness and
-older runtime behaviour remain qualification tasks. Plain protocol-1 transport
-is not evidence of group0-only or full sixteen-group endpoint support.
+experimental optional macOS 15 SDK manager implementation associated exact
+directional refs; enabled blocks report positive support, explicit disabled
+ranges report unsupported, uncovered complements remain unknown. The pure
+mask derivation and group-fencing policy remain tested. **The manager
+integration has been removed from the active backend at this blocked draft
+checkpoint** because its documented main-thread contract conflicts with the
+headless worker architecture. The active scan exposes unknown support, not
+a positive B3 group-discovery qualification or an approved scope reduction.
+Plain protocol-1 transport is not evidence of group0-only or all16 endpoint
+support. See the second architectural gate below.
 
 Per context: at most 64 observations, 64 route slots, 1024 complete messages
 per input, 256 topology records and 256 ingress records. Worker registry
@@ -154,6 +157,25 @@ module teardown are not falsely claimed qualified.
   **trailing** zeroes; corrected the fixture and added stage-specific
   diagnostics. Portable partial-group mask derivation was isolated and
   tested (466 combined codec/mask assertions locally).
+- [50979157881](https://github.com/logiclrd/DQD.MIDI/actions/runs/50979157881)
+  and [50979166034](https://github.com/logiclrd/DQD.MIDI/actions/runs/50979166034),
+  source `fe49278d4dda7a17b7970840f5de58757ba42f91`: ARM64 passed main
+  (382 assertions) and offline suite (27); Intel passed real traffic and
+  200 generation opens but timed out on authoritative final removal in both
+  runs. Intel offline suite passed 27 assertions. Both architectures' real
+  mutable fixture initialized after correcting SysEx ID, then
+  registerFunctionBlocks returned NO with no NSError. Metadata is
+  UNEXERCISED, not passed. The actual SDK header printed in the logs exposes
+  the additional architectural gate below. More detailed final-removal
+  diagnostics and controlled reconciliation/isolated process metrics were
+  added at checkpoint; qualification pending.
+- [50979165632](https://github.com/logiclrd/DQD.MIDI/actions/runs/50979165632)
+  common six-RID ABI/managed shim suite passed; Windows production
+  [50979165570](https://github.com/logiclrd/DQD.MIDI/actions/runs/50979165570)
+  and Linux [50979165466](https://github.com/logiclrd/DQD.MIDI/actions/runs/50979165466)
+  passed native load/preparation checks (Linux service unavailable on hosted
+  runners, no real I/O claimed). First-client characterization remained green
+  [50979165569](https://github.com/logiclrd/DQD.MIDI/actions/runs/50979165569).
 - Native controlled partial-activation failure (14 assertions) and
   capture-owner/parent/group/ingress policy (24 assertions) passed on both;
   these do not establish actual late callback or provider-side resource release.
@@ -240,7 +262,34 @@ would itself need specification and qualification. No polling substitute,
 implicit host pump requirement, public contract modification, or native
 server manipulation has been implemented.
 
-## SDK group metadata investigation (declarations only)
+## Second architectural gate — UMP metadata cache main-thread dependency
+
+The actual macOS 15.5 SDK header `CoreMIDI/MIDIUMPEndpointManager.h` in
+[Intel job 157382808313](https://github.com/logiclrd/DQD.MIDI/actions/runs/50979157881/job/157382808313)
+says the local cache is updated on the client process main thread and that
+all manager interaction should occur on that thread. This is an explicit SDK
+contract, independently of whether an off-main getter might happen to work.
+The continuation's supported application may have a completely unpumped main
+thread. Private first-client CFRunLoop ownership does not establish progress
+of the main-thread cache. Synchronously dispatching to the main thread can
+deadlock an ordinary caller; servicing a private CFRunLoop is not a
+substitute for that cache's documented thread. No alternate supported API
+with reliable directional function-block history has yet been established.
+
+The attempted fixture is isolated and main-thread serviced in its own
+process. Initially its malformed one-byte SysEx ID prevented creation; after
+correcting trailing zero padding, its endpoint and both blocks initialized,
+but registerFunctionBlocks returned NO without NSError on both architectures.
+Thus **no actual metadata update/history experiment succeeded**; we do not
+claim a measured lack of notifications in all unpumped hosts or impossibility
+of other documented means. The off-main experimental implementation in
+`fe49278d4dda7a17b7970840f5de58757ba42f91` is preserved in Git history, not
+enabled in the blocked draft. The pure directional mask and native ingress
+policy remain available. The library has not acquired an application/UI pump
+requirement or relaxed B3 group-history acceptance. Escalate to Arc Direction
+before choosing an alternative source or intentionally limiting capabilities.
+
+## SDK group metadata investigation (historical declarations and experiment)
 
 Both CI SDKs expose the macOS 15.0-gated `MIDIUMPEndpointManager`,
 `MIDIUMPEndpoint` and `MIDIUMPFunctionBlock` types. The manager exposes

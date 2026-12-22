@@ -93,7 +93,14 @@ internal static class Program
     }
     private static void Removed(MidiContext c,uint source,uint destination)
     {
-        Until(()=>c.GetInventory().IsAuthoritative&&Find(c,MidiDirection.Input,source)==null&&Find(c,MidiDirection.Output,destination)==null,"authoritative source/destination removal");
+        try{Until(()=>c.GetInventory().IsAuthoritative&&Find(c,MidiDirection.Input,source)==null&&Find(c,MidiDirection.Output,destination)==null,"authoritative source/destination removal");}
+        catch(TimeoutException){
+            var inventory=c.GetInventory();
+            Console.WriteLine($"REMOVAL TIMEOUT source={source} destination={destination} authoritative={inventory.IsAuthoritative} revision={inventory.Revision} diagnostic={inventory.Diagnostic}");
+            foreach(var endpoint in inventory.Endpoints)Console.WriteLine($"  {endpoint.Direction} {endpoint.Name} {endpoint.Detail}");
+            while(c.TryReadChange() is {} change)Console.WriteLine($"  CHANGE {change.Revision} {change.Kind} {change.Reason} {change.Endpoint?.Detail}");
+            throw;
+        }
     }
     private static MidiReception Read(MidiConnection r)
     {
