@@ -95,7 +95,7 @@ int main() {
         check(none.unsupported==65535&&!none.supported,"explicit known empty support");
         in.add(2,5,1,false,2);check(!in.valid&&!in.supported&&!in.unsupported,"contradictory overlapping block invalidates knowledge");
         out.add(1,16,1,true,1);check(!out.valid&&!out.supported&&!out.unsupported,"invalid bounds invalidate partial knowledge");
-        for(unsigned direction:{0,4}){
+        for(unsigned direction:{4,255}){
             GroupKnowledge invalid{};invalid.add(direction,0,1,true,1);
             check(!invalid.valid&&!invalid.covered,"invalid direction");
         }
@@ -103,6 +103,18 @@ int main() {
             GroupKnowledge invalid{};invalid.add(3,15,count,true,2);
             check(!invalid.valid&&!invalid.covered,"invalid span");
         }
+        GroupKnowledge partial{};
+        partial.add(0,3,1,true,1);partial.add(1,5,1,true,1);partial.add(3,15,1,false,1);
+        check(partial.valid&&partial.uncertain==8&&partial.supported==32&&partial.unsupported==32768,
+            "SDK unknown direction leaves only that range unknown");
+        partial.add(1,3,1,false,1);
+        check(partial.valid&&partial.supported==32&&partial.unsupported==32768,
+            "potential overlap with unknown direction does not invent directional facts");
+        partial.add(0,5,1,true,1);
+        check(partial.valid&&!partial.supported&&partial.unsupported==32768,
+            "unknown direction range masks overlapping prior fact independent of order");
+        partial.add(1,5,1,false,1);
+        check(!partial.valid,"two explicit contradictory directional claims remain invalid");
         GroupKnowledge independent{};independent.add(1,0,1,true,1);independent.add(2,0,1,false,1);
         check(independent.valid&&independent.supported==1&&!independent.unsupported,"opposite directions may overlap without conflicting");
     }

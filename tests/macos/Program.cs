@@ -310,10 +310,25 @@ internal static class Program
         var initialOutput=Get(c,MidiDirection.Output,dest);
         Console.WriteLine($"Metadata initial support: input 5={initialInput.GetGroupSupport(5)} output 3={initialOutput.GetGroupSupport(3)}");
         MidiEndpoint? input=null,output=null;
-        Until(()=>{
+        bool Known(){
             input=Find(c,MidiDirection.Input,source);output=Find(c,MidiDirection.Output,dest);
             return input?.GetGroupSupport(5)==GroupSupport.Supported&&output?.GetGroupSupport(3)==GroupSupport.Supported;
-        },"real directional UMP function blocks");
+        }
+        var initialWait=Stopwatch.StartNew();
+        while(!Known()&&initialWait.Elapsed<TimeSpan.FromSeconds(1))Thread.Sleep(1);
+        if(!Known()){
+            Console.WriteLine("Actual cache did not advertise both directional ranges; testing explicit post-registration Function Block reconfiguration.");
+            peer.Command("configure-meta-away");
+            // Ensure the producer's main loop services the intermediate state.
+            Thread.Sleep(200);
+            peer.Command("configure-meta");
+        }
+        try{Until(Known,"real directional UMP function blocks");}
+        catch(TimeoutException){
+            var inventory=c.GetInventory();
+            Console.WriteLine($"Actual cache after reconfiguration: authoritative={inventory.IsAuthoritative} input5={input?.GetGroupSupport(5)} output3={output?.GetGroupSupport(3)} diagnostic={inventory.Diagnostic}");
+            throw;
+        }
         Check(input!.GetGroupSupport(3)==GroupSupport.Unknown&&output!.GetGroupSupport(5)==GroupSupport.Unknown,"no invented opposite-direction knowledge");
         using var route=c.OpenOutput(output!,3);
         var other=peer.Add(0);

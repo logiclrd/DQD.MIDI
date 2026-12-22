@@ -408,5 +408,12 @@ int main() {
     CHECK(route(h,continuing)->terminal.reason==DM_HISTORY_LOST);
     CHECK(reconcile_using(h,true,&e,unstable_scan,&evidence)==DM_OK&&h.valid);
     unregister_context(race);
+    // A final cache value reached through another endpoint's notification
+    // cannot silently downgrade prior confirmed directional knowledge.
+    Registry isolated{};
+    apply_metadata(isolated,supported,11,0,false,true);
+    CHECK(isolated.metadata_valid);
+    apply_metadata_batch(isolated,disabled,nullptr,0);
+    CHECK(!isolated.metadata_valid&&isolated.metadata_error.domain);
     std::printf("B3 controlled native policy/capture owner PASS: %u assertions; no native MIDI traffic or late-provider occurrence claimed\n",assertions);
 }

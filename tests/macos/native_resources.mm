@@ -8,10 +8,11 @@
 namespace {
 unsigned assertions=0;
 #define CHECK(x) do{++assertions;if(!(x)){std::fprintf(stderr,"resource test line %d: %s\n",__LINE__,#x);std::abort();}}while(0)
-void ok(dm_status value,const dm_error& error) {
-    if(value!=DM_OK)std::fprintf(stderr,"status=%d native=%lld %.*s\n",value,static_cast<long long>(error.code),int(error.length),reinterpret_cast<const char*>(error.text));
+void check_ok(dm_status value,const dm_error& error,const char* operation,int line) {
+    if(value!=DM_OK)std::fprintf(stderr,"resource operation line=%d %s status=%d native=%lld %.*s\n",line,operation,value,static_cast<long long>(error.code),int(error.length),reinterpret_cast<const char*>(error.text));
     CHECK(value==DM_OK);
 }
+#define ok(value,error) check_ok((value),(error),#value,__LINE__)
 void pump() {if(!pthread_main_np())std::abort();(void)CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.001,false);}
 struct Counts {unsigned ports=0,connected=0,registrations=0,routes=0,tickets=0;};
 Counts counts(dm_context& ctx) {
@@ -48,12 +49,32 @@ int main(int argc,char** argv) {
         auto base=counts(*ctx);CHECK(base.registrations==1&&!base.ports&&!base.routes);
         auto open_one=[&](MIDIEndpointRef ref,uint32_t dir){
             uint64_t presence_token=0,selection=0,gen=0;
-            {std::lock_guard guard(ctx->core->mutex);auto* o=observed(*ctx->core,ref,dir);CHECK(o);presence_token=o->info.presence;selection=o->info.selection[3];}
+            // Await the same authoritative readiness condition an ordinary
+            // caller uses; do not compare a token from a pending snapshot.
+            auto ready_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+            for(;;){
+                {std::lock_guard guard(ctx->core->mutex);auto* o=observed(*ctx->core,ref,dir);
+                 if(o&&ctx->core->valid&&!ctx->core->dirty){
+                     presence_token=o->info.presence;selection=o->info.selection[3];break;
+                 }}
+                CHECK(std::chrono::steady_clock::now()<ready_deadline);pump();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            CHECK(presence_token&&selection);
             ok(begin(ctx,presence_token,selection,dir,3,&gen,&e),e);CHECK(gen);
             auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
             for(;;){
                 auto result=publish(ctx,gen,&e);
-                if(result!=DM_PENDING){ok(result,e);break;}
+                if(result!=DM_PENDING){
+                    if(result!=DM_OK){
+                        std::lock_guard guard(ctx->core->mutex);
+                        auto* r=route(*ctx->core,gen);
+                        std::fprintf(stderr,"publish ref=%u dir=%u gen=%llu terminal=%u dirty=%d valid=%d ingress=%llu\n",
+                            unsigned(ref),dir,static_cast<unsigned long long>(gen),r?r->terminal.reason:0,
+                            ctx->core->dirty,ctx->core->valid,static_cast<unsigned long long>(ctx->core->ingress));
+                    }
+                    ok(result,e);break;
+                }
                 CHECK(std::chrono::steady_clock::now()<deadline);pump();
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }

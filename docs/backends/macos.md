@@ -457,3 +457,31 @@ At the original checkpoint all production B3-T1–T11 coverage remained outstand
 See the continuation ledger above for newer, separately classified evidence. The native
 prerequisite experiment qualifies only the specific first-client scenarios,
 not the production API or any universal provider behavior.
+
+
+## Third continuation: actual SDK unknown directional value
+
+Intel production [job 157842346303](https://github.com/logiclrd/DQD.MIDI/actions/runs/51114221226/job/157842346303)
+compiled with warnings as errors, passed controlled native policy 432 assertions,
+ordinary main 378, offline 23, history 46, ownership 156, collectible 9, and all
+four dispatch-failure cases (6 each). The native resource-count scenario
+returned DM_STALE without a diagnostic identifying the specific operation;
+the scenario now awaits authoritative exact selections and prints operation,
+line and publication terminal/epoch on failure. It has not passed yet.
+
+The mutable fixture local block ID 1: direction=1, first=3, span=1, enabled=1;
+local block ID 2: direction=2, first=5, span=1, enabled=1. The consumer cache
+reported the same exact endpoint pair and block ID 1 as direction=0, first=3,
+span=1, enabled=1. The SDK defines direction 0 as Unknown, not Input or Output.
+Handle this explicit incomplete fact as unknown for its range in both
+directions, without losing disjoint valid directional range knowledge or
+inventing a direction from protocol/label/UI hint. Overlapping explicit
+contradictory known claims and invalid ranges remain faults. A silent change
+in previously observed directional knowledge without a corresponding event
+invalidates history; a notified change retires prior affected epochs. This
+is not a waiver of actual metadata qualification: the independent virtual
+provider must still advertise actual directional groups and allow real
+disable/restore. Use named SDK direction and UI hint constants and try an
+explicit post-registration block reconfiguration (away, then back) if
+initial observed direction remains unknown. The test still fails if the
+actual cache never establishes confirmed directional groups.

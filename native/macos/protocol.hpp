@@ -52,21 +52,25 @@ constexpr uint32_t encode(unsigned group,const uint8_t* bytes,unsigned length) n
 
 // A partial cache supplies explicit positive and negative ranges only. A
 // conflicting/invalid block makes all knowledge for this direction unknown.
-// Device-relative direction: 1 receives, 2 sends, 3 bidirectional.
+// Device-relative direction: 1 receives, 2 sends, 3 bidirectional. SDK
+// explicitly defines 0 as Unknown. Its range supplies no directional fact;
+// mask that uncertain range without inventing either direction or discarding
+// independently known disjoint ranges.
 struct GroupKnowledge {
-    unsigned supported=0,unsupported=0,covered=0;
+    unsigned supported=0,unsupported=0,covered=0,uncertain=0;
     bool valid=true;
     void add(unsigned direction,unsigned first,unsigned count,bool enabled,unsigned remote_direction) noexcept {
         if(!valid)return;
-        if(direction==0||direction>3||first>=16||!count||count>16-first||
+        if(direction>3||first>=16||!count||count>16-first||
             (remote_direction!=1&&remote_direction!=2)){
-            valid=false;supported=unsupported=covered=0;return;
+            valid=false;supported=unsupported=covered=uncertain=0;return;
         }
-        if(!(direction&remote_direction))return;
         const unsigned mask=((1u<<count)-1u)<<first;
-        if(covered&mask){valid=false;supported=unsupported=covered=0;return;}
+        if(!direction){uncertain|=mask;supported&=~mask;unsupported&=~mask;return;}
+        if(!(direction&remote_direction))return;
+        if(covered&mask){valid=false;supported=unsupported=covered=uncertain=0;return;}
         covered|=mask;
-        if(enabled)supported|=mask;else unsupported|=mask;
+        if(enabled)supported|=mask&~uncertain;else unsupported|=mask&~uncertain;
     }
 };
 

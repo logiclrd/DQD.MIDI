@@ -462,6 +462,10 @@ void apply_metadata_batch(Registry& r,Metadata next,const ResolvedMeta* events,u
         const auto* event=last(item);
         const bool added=event&&event->kind==MetaKind::Added;
         const bool removed=event&&event->kind==MetaKind::Removed;
+        if(had_baseline&&new_item&&item.blocked==MetaBlock::None&&!event&&
+           (item.supported!=new_item->supported||item.unsupported!=new_item->unsupported)){
+            metadata_loss_locked(r,local_error(DM_HISTORY,"UMP directional knowledge changed without an associated notification"));return;
+        }
         if(item.blocked==MetaBlock::NativeRemoved&&new_item&&!(added&&event->serial>item.native_removal)){
             new_item->blocked=item.blocked;new_item->native_removal=item.native_removal;
         }

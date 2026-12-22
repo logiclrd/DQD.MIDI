@@ -127,10 +127,10 @@ int main(){
                         meta=[[MIDIUMPMutableEndpoint alloc] initWithName:@"DQD.B3 metadata" deviceInfo:info
                             productInstanceID:@"DQD-B3-T3" MIDIProtocol:kMIDIProtocol_2_0 destinationCallback:^(const MIDIEventList* list,void*){trace->receive(3,list);}];
                         if(!meta){std::cout<<"UNAVAILABLE MIDIUMPMutableEndpoint initializer returned nil"<<std::endl;continue;}
-                        inputBlock=[[MIDIUMPMutableFunctionBlock alloc] initWithName:@"Remote input" direction:MIDIUMPFunctionBlockDirection(1)
-                            firstGroup:3 totalGroupsSpanned:1 maxSysEx8Streams:0 MIDI1Info:MIDIUMPFunctionBlockMIDI1Info(0) UIHint:MIDIUMPFunctionBlockUIHint(0) isEnabled:YES];
-                        outputBlock=[[MIDIUMPMutableFunctionBlock alloc] initWithName:@"Remote output" direction:MIDIUMPFunctionBlockDirection(2)
-                            firstGroup:5 totalGroupsSpanned:1 maxSysEx8Streams:0 MIDI1Info:MIDIUMPFunctionBlockMIDI1Info(0) UIHint:MIDIUMPFunctionBlockUIHint(0) isEnabled:YES];
+                        inputBlock=[[MIDIUMPMutableFunctionBlock alloc] initWithName:@"Remote input" direction:kMIDIUMPFunctionBlockDirectionInput
+                            firstGroup:3 totalGroupsSpanned:1 maxSysEx8Streams:0 MIDI1Info:MIDIUMPFunctionBlockMIDI1Info(0) UIHint:kMIDIUMPFunctionBlockUIHintReceiver isEnabled:YES];
+                        outputBlock=[[MIDIUMPMutableFunctionBlock alloc] initWithName:@"Remote output" direction:kMIDIUMPFunctionBlockDirectionOutput
+                            firstGroup:5 totalGroupsSpanned:1 maxSysEx8Streams:0 MIDI1Info:MIDIUMPFunctionBlockMIDI1Info(0) UIHint:kMIDIUMPFunctionBlockUIHintSender isEnabled:YES];
                         NSError* error=nil;
                         MIDIUMPMutableEndpoint* endpoint=meta;
                         if(!inputBlock||!outputBlock){std::cout<<"UNAVAILABLE FunctionBlock initializer returned nil (input="<<bool(inputBlock)<<", output="<<bool(outputBlock)<<")"<<std::endl;continue;}
@@ -168,6 +168,27 @@ int main(){
                                 <<" enabled="<<bool(block.isEnabled)<<" MIDI1="<<unsigned(block.MIDI1Info)<<std::endl;
                         std::cout<<"OK "<<endpoint.MIDISource<<" "<<endpoint.MIDIDestination<<std::endl;
                     }else std::cout<<"UNAVAILABLE metadata API unavailable"<<std::endl;
+                    continue;
+                }
+                if(op=="configure-meta-away"||op=="configure-meta"){
+                    if(!pthread_main_np())return 2;
+                    if(@available(macOS 15.0,*)){
+                        // Investigate whether a real post-registration update repairs a
+                        // cache direction published as SDK Unknown despite local input/output.
+                        const bool away=op=="configure-meta-away";
+                        auto reconfigure=[](MIDIUMPMutableFunctionBlock* block,MIDIUMPGroupNumber group,
+                            MIDIUMPFunctionBlockDirection dir,MIDIUMPFunctionBlockUIHint hint){
+                            NSError* error=nil;
+                            bool ok=[block reconfigureWithFirstGroup:group direction:dir MIDI1Info:MIDIUMPFunctionBlockMIDI1Info(0) UIHint:hint error:&error];
+                            std::cerr<<"metadata reconfigure returned="<<ok<<" error="<<(error.localizedDescription.UTF8String?:"no NSError")
+                                <<" id="<<unsigned(block.functionBlockID)<<" direction="<<unsigned(block.direction)
+                                <<" first="<<unsigned(block.firstGroup)<<" span="<<unsigned(block.totalGroupsSpanned)<<std::endl;
+                            return block.direction==dir&&block.firstGroup==group&&block.totalGroupsSpanned==1;
+                        };
+                        bool a=reconfigure(inputBlock,away?4:3,kMIDIUMPFunctionBlockDirectionInput,kMIDIUMPFunctionBlockUIHintReceiver);
+                        bool b=reconfigure(outputBlock,away?6:5,kMIDIUMPFunctionBlockDirectionOutput,kMIDIUMPFunctionBlockUIHintSender);
+                        std::cout<<(a&&b?"OK":"ERR mutable function block reconfiguration")<<std::endl;
+                    }else std::cout<<"ERR metadata unavailable"<<std::endl;
                     continue;
                 }
                 if(op=="disable-meta"||op=="enable-meta"||op=="drop-meta"){
