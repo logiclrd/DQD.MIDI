@@ -107,6 +107,58 @@ classifying the historical crash as a runner-only error.
   a provider failing to release ownership is not treated as normal operation
   or hidden by unlimited new tickets.
 
+## B2 follow-up: narrowly bounded watcher activation recovery
+
+After the B2 merge, [Windows x64 job 157332665268](https://github.com/logiclrd/DQD.MIDI/actions/runs/50963875761/job/157332665268)
+failed the first native fault repetition. The injected partial startup failure
+cleaned up (input Stopped acknowledged, worker joined, watchers released,
+cleanup diagnostic zero). The next owner's RoInitialize succeeded, then the
+input-selector checkpoint returned HRESULT 0x80080008,
+[`CO_E_SERVER_STOPPING`](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/705fb797-2175-4a90-b5a3-3918024b10b8).
+This is an explicit activation/server-stopping failure, not the previous
+unlocalized ARM64 access violation. The old checkpoint encompassed both
+RoGetActivationFactory and GetDeviceSelector, so it cannot establish which
+call or native server failed. The server's precise shutdown chronology is
+not known. ARM64 and non-Windows regressions passed that post-merge run.
+
+The watcher bootstrap now obtains both direction-specific selectors and the
+DeviceInformation statics before constructing, registering or starting
+either watcher. The exception scope is intentionally limited to those factory
+acquisitions and read-only selector calls. If and only if the HRESULT is
+CO_E_SERVER_STOPPING, release the affected apartment-local factory (including
+on exhaustion), wait 25, 50, 100, 200, 400, then 800 ms, and retry the affected
+operation; a selector retry re-acquires its factory first. Both directions
+and enumeration share **one** six-retry budget per initial bootstrap or
+explicit failed-observer Refresh (at most 1,575 ms scheduled wait in total,
+not a hard deadline on native calls or scheduling). Shutdown/invalidity
+interrupts backoff. Access denial, class/interface absence and all other
+errors fail immediately, retaining their exact native code and specific
+factory/selector diagnostic. A persistent server-stopping error fails with
+that exact HRESULT after the budget is spent. An invalid observer remains
+nonauthoritative on failed recovery; a later explicit Refresh has its own
+budget. No API/ABI change.
+
+There are **no retries** of CreateWatcher, registration, Start, Stop,
+FromIdAsync, port registration, SendBuffer or cleanup. In particular, this
+is not a retry of MIDI connections, nor a retry of a whole partially started
+watcher set. Existing observer fencing, old-generation retirement, bounded
+tickets, admission/drain gates, worker-local factories, exceptional async
+operation handoff and process-lifetime DLL-image pinning are unchanged.
+No process-global factory cache, caller apartment change, global MTA lease
+or permanent worker is introduced. Successful recovery is transparent to
+the public API; test-only logs distinguish the precise bootstrap stage and
+HRESULT, actual versus injected failure, and retry count/delay.
+
+Qualification includes a portable exact-code/aggregate-budget model and
+test-only injections at actual bootstrap boundaries, followed by real
+activation and watchers on success. Persistent stopping, nonretryable
+access denial and class absence, the same stopping HRESULT injected after
+an actual watcher Start (must not retry), explicit Refresh recovery and
+shutdown interrupting a deterministic backoff barrier are tested separately.
+An injected failure is not evidence of reproducing actual provider shutdown.
+Final native x64/ARM64 CI and actual x64 desktop requalification results are
+tracked in PR #6.
+
 ## Identity, observation and delivery
 
 Two exact selectors (input and output) drive direction-specific DeviceInterface

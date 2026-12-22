@@ -9,6 +9,19 @@
 namespace dm_windows {
 using namespace dm_policy;
 constexpr unsigned DataCapacity=1024, ControlCapacity=256, MaxId=8192;
+// One shared budget for a watcher-infrastructure bootstrap, not per call,
+// direction, connection or context lifetime. Zero means fail without retry.
+// These are scheduled waits, not a deadline on arbitrary native COM calls.
+constexpr uint32_t ServerStopping=0x80080008u; // CO_E_SERVER_STOPPING
+constexpr std::array<unsigned,6> ActivationBackoffMs{25,50,100,200,400,800};
+struct ActivationRetryBudget {
+    unsigned used=0;
+    unsigned next_delay_ms(const dm_error& error) noexcept {
+        if(error.domain!=DM_DOMAIN_HRESULT||uint32_t(error.code)!=ServerStopping||
+            used>=ActivationBackoffMs.size())return 0;
+        return ActivationBackoffMs[used++];
+    }
+};
 inline dm_error local_error(dm_status status,const char* message) noexcept {
     dm_error e{};e.domain=DM_DOMAIN_ABI;e.code=status;
     e.length=static_cast<uint32_t>(std::min(std::strlen(message),size_t(DM_TEXT)));
@@ -85,6 +98,7 @@ struct Core : State<DataCapacity,ControlCapacity> {
 #ifdef DM_WINDOWS_TEST_ONLY
     bool test_receive_pause=false, test_receive_reached=false, test_receive_draining=false;
     bool test_stop_pause=false, test_stop_reached=false, test_stop_draining=false;
+    bool test_activation_pause=false, test_activation_reached=false;
 #endif
 };
 inline void kick(Core& c) noexcept {++c.work;signal(c);}

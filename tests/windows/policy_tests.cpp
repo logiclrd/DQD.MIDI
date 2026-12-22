@@ -111,8 +111,25 @@ static void gate_model(){
     gate.drain();callback.join();
     check(gate.idle()&&!gate.enter(),"drained gate remains sealed");
 }
+static void activation_retry_model(){
+    ActivationRetryBudget budget;
+    dm_error error=local_error(DM_FAILED,"server stopping");
+    error.domain=DM_DOMAIN_HRESULT;error.code=static_cast<int32_t>(ServerStopping);
+    unsigned sum=0;
+    for(unsigned delay:ActivationBackoffMs){
+        check(budget.next_delay_ms(error)==delay,"only specified backoff");
+        sum+=delay;
+        dm_error wrong=error;wrong.domain=DM_DOMAIN_ABI;
+        check(!budget.next_delay_ms(wrong),"same number in another domain is not retryable");
+        wrong=error;wrong.code=static_cast<int32_t>(0x80070005u);
+        check(!budget.next_delay_ms(wrong),"access denied is not retryable");
+    }
+    check(sum==1575&&budget.used==6&&!budget.next_delay_ms(error),"one bounded shared retry budget");
+    ActivationRetryBudget next;
+    check(next.next_delay_ms(error)==25,"new explicit bootstrap has new budget");
+}
 int main() {
-    topology();capacity();gate_model();
+    topology();capacity();gate_model();activation_retry_model();
     uint8_t out[DM_TEXT]{};uint32_t used=DM_TEXT-3;
     utf8(out,used,L"\U0001f3b5");
     check(used==DM_TEXT-3,"never split UTF-8 scalar");
