@@ -1,0 +1,48 @@
+name: B3 CoreMIDI first-client prerequisite
+on:
+  pull_request:
+    paths:
+      - tests/macos/first_client_gate.mm
+      - .github/workflows/b3-first-client-gate.yml
+  workflow_dispatch:
+jobs:
+  first-client:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build warnings-as-errors and record actual SDK
+        run: |
+          sw_vers
+          uname -a
+          xcrun --sdk macosx --show-sdk-version
+          xcrun --sdk macosx clang++ --version
+          git rev-parse HEAD
+          echo 'Deployment target: 11.0 (experiment)'
+          sdk=$(xcrun --sdk macosx --show-sdk-path)
+          headers="$sdk/System/Library/Frameworks/CoreMIDI.framework/Headers"
+          for hdr in MIDIUMPEndpointManager.h MIDIUMPEndpoint.h MIDIUMPFunctionBlock.h; do
+            if test -f "$headers/$hdr"; then cat "$headers/$hdr"; else echo "Missing $hdr"; fi
+          done
+          xcrun --sdk macosx clang++ -std=c++17 -Wall -Wextra -Werror -O2 -fblocks -mmacosx-version-min=11.0 tests/macos/first_client_gate.mm -framework CoreMIDI -framework CoreFoundation -o /tmp/b3-first-client
+          file /tmp/b3-first-client
+      - name: Isolated actual CoreMIDI history scenarios
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          results = {}
+          for mode in ('library-first', 'external-serviced', 'external-unserviced'):
+              print(f'PROCESS {mode}', flush=True)
+              try:
+                  results[mode] = subprocess.run(['/tmp/b3-first-client', mode], timeout=60).returncode
+              except subprocess.TimeoutExpired:
+                  results[mode] = 124
+              print(f'PROCESS {mode} exit={results[mode]}', flush=True)
+          print('B3 prerequisite results:', results, flush=True)
+          if any(rc != 0 for rc in results.values()):
+              raise SystemExit(1)
+          PY
