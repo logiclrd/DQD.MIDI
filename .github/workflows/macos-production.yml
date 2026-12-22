@@ -1,0 +1,37 @@
+name: macOS transport development and qualification
+on:
+  push:
+    paths: ['Directory.Build.props', 'native/**', 'src/**', 'tests/macos/**', '.github/workflows/macos-production.yml']
+  pull_request:
+    paths: ['Directory.Build.props', 'native/**', 'src/**', 'tests/macos/**', '.github/workflows/macos-production.yml']
+  workflow_dispatch:
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record native environment and metadata API declarations
+        run: |
+          sw_vers
+          uname -a
+          git rev-parse HEAD
+          xcrun --sdk macosx --show-sdk-version
+          xcrun --sdk macosx clang++ --version
+          sdk=$(xcrun --sdk macosx --show-sdk-path)
+          headers="$sdk/System/Library/Frameworks/CoreMIDI.framework/Headers"
+          for hdr in MIDIUMPCI.h MIDIUMPMutableEndpoint.h MIDIUMPMutableFunctionBlock.h; do
+            if test -f "$headers/$hdr"; then cat "$headers/$hdr"; else echo "Missing $hdr"; fi
+          done
+      - name: Build native anchor fixture with warnings as errors
+        run: |
+          cmake -S native/macos -B build-macos -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-macos --config Release
+          file build-macos/libb3_anchor_fixture.dylib build-macos/anchor_tests
+          otool -L build-macos/libb3_anchor_fixture.dylib
+      - name: Run native anchor and portable protocol qualification
+        run: ctest --test-dir build-macos -C Release --output-on-failure -V
