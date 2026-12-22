@@ -26,7 +26,7 @@ using namespace winrt::Windows::Storage::Streams;
 namespace {
 using Clock=std::chrono::steady_clock;
 #ifdef DM_WINDOWS_TEST_ONLY
-enum class TestPhase { None, BeforeIssue, BeforeReady, BeforeSend, BeforeCapture };
+enum class TestPhase { None, BeforeIssue, BeforeReady, BeforeSend };
 std::atomic<bool> test_partial_start{false};
 struct TestControl {
     TestPhase phase=TestPhase::None;
@@ -186,7 +186,7 @@ struct Watch {
             auto* abi=reinterpret_cast<ABI::Windows::Devices::Enumeration::IDeviceWatcher*>(get_abi(object));
             HRESULT hr=S_OK;
             for(unsigned i=registered;i;i--) {
-                EventRegistrationToken tok{token[i-1].value};
+                ::EventRegistrationToken tok{token[i-1].value};
                 switch(i-1){
                     case 0:hr=abi->remove_Added(tok);break;
                     case 1:hr=abi->remove_Updated(tok);break;
@@ -249,11 +249,11 @@ struct Completion {
     explicit Completion(const std::shared_ptr<Core>& c):t(ticket(c)){}
     // A detached, late provider completion owns cleanup of its own result.
     // No operation references or cycles in the handler.
-    template<class T> void callback(IAsyncOperation<T> const& op,AsyncStatus status) noexcept {
+    template<class T> void callback(IAsyncOperation<T> const& op,winrt::Windows::Foundation::AsyncStatus status) noexcept {
         bool cleanup;
         {std::lock_guard lock(mutex);notified=true;cleanup=detached;}
         if(cleanup){
-            try {if(status==AsyncStatus::Completed){auto port=op.GetResults();if(port)port.Close();}}
+            try {if(status==winrt::Windows::Foundation::AsyncStatus::Completed){auto port=op.GetResults();if(port)port.Close();}}
             catch(...){} // context gone; no terminal can be rewritten
             try{op.Close();}catch(...){}
         } else if(auto c=t->core.lock()){std::lock_guard lock(c->mutex);kick(*c);}
@@ -288,6 +288,9 @@ struct dm_context {
     Request* refresh_request=nullptr;
 #ifdef DM_WINDOWS_TEST_ONLY
     TestControl test;
+    HRESULT test_init_result=E_FAIL, test_apartment_result=E_FAIL;
+    APTTYPE test_apartment=APTTYPE_CURRENT;
+    APTTYPEQUALIFIER test_qualifier=APTTYPEQUALIFIER_NONE;
 #endif
 };
 namespace {
@@ -374,7 +377,7 @@ void close_port(dm_context& ctx,NativeRoute& n) noexcept {
     if(n.input){
         if(n.registered){
             auto* abi=reinterpret_cast<ABI::Windows::Devices::Midi::IMidiInPort*>(get_abi(n.input));
-            HRESULT hr=abi->remove_MessageReceived(EventRegistrationToken{n.token.value});
+            HRESULT hr=abi->remove_MessageReceived(::EventRegistrationToken{n.token.value});
             if(FAILED(hr))e=hr_error(hr,"revoke MIDI receive");
         }
         try{n.input.Close();}catch(...){if(!e.domain)e=caught("close MIDI input");}
@@ -392,7 +395,7 @@ void close_port(dm_context& ctx,NativeRoute& n) noexcept {
 }
 template<class T> void install_completion(const std::shared_ptr<Core>& c,NativeRoute& n,IAsyncOperation<T> const& op) {
     n.completion=std::make_shared<Completion>(c);
-    op.Completed([p=n.completion](IAsyncOperation<T> const& a,AsyncStatus status) noexcept {p->callback(a,status);});
+    op.Completed([p=n.completion](IAsyncOperation<T> const& a,winrt::Windows::Foundation::AsyncStatus status) noexcept {p->callback(a,status);});
 }
 void issue_open(dm_context& ctx,size_t i) noexcept {
     auto& c=*ctx.state;auto& n=ctx.native[i];uint64_t gen=0;
@@ -436,7 +439,7 @@ template<class T> bool check_completion(dm_context& ctx,NativeRoute& n,IAsyncOpe
             try {op.Cancel();}catch(...){route_error(ctx.state,n.gen,caught("cancel FromIdAsync"),DM_OP_BACKEND);}
         }
         auto status=op.Status();
-        if(status==AsyncStatus::Started) {
+        if(status==winrt::Windows::Foundation::AsyncStatus::Started) {
             if(dead&&n.cancel_requested&&Clock::now()>=n.cancel_deadline) {
                 // Report a provider's non-completion, never retain the context
                 // or a worker indefinitely. The bounded delegate, if installed,
@@ -453,14 +456,14 @@ template<class T> bool check_completion(dm_context& ctx,NativeRoute& n,IAsyncOpe
             }
             return false;
         }
-        if(status==AsyncStatus::Completed){
+        if(status==winrt::Windows::Foundation::AsyncStatus::Completed){
             port=op.GetResults();
             if(!port)route_error(ctx.state,n.gen,local_error(DM_FAILED,"FromIdAsync completed with null port"),DM_OP_BACKEND);
-        } else if(status==AsyncStatus::Canceled||status==AsyncStatus::Error) {
+        } else if(status==winrt::Windows::Foundation::AsyncStatus::Canceled||status==winrt::Windows::Foundation::AsyncStatus::Error) {
             // Preserve the returned HRESULT; don't invent one for status-only failure.
             auto hr=op.ErrorCode();
             dm_error e=hr.value<0?hr_error(hr.value,"FromIdAsync completion"):
-                local_error(DM_FAILED,status==AsyncStatus::Canceled?"FromIdAsync canceled":"FromIdAsync Error without failure HRESULT");
+                local_error(DM_FAILED,status==winrt::Windows::Foundation::AsyncStatus::Canceled?"FromIdAsync canceled":"FromIdAsync Error without failure HRESULT");
             route_error(ctx.state,n.gen,e,DM_OP_BACKEND);
         } else route_error(ctx.state,n.gen,local_error(DM_FAILED,"Unexpected FromIdAsync status"),DM_OP_BACKEND);
     } catch(...){route_error(ctx.state,n.gen,caught("FromIdAsync status/results"),DM_OP_BACKEND);}
@@ -556,6 +559,10 @@ void refresh_owner(dm_context& ctx,Request& request) noexcept {
 void owner(dm_context& ctx) noexcept {
     auto& c=*ctx.state;
     Apartment apartment;
+#ifdef DM_WINDOWS_TEST_ONLY
+    ctx.test_init_result=apartment.result;
+    ctx.test_apartment_result=CoGetApartmentType(&ctx.test_apartment,&ctx.test_qualifier);
+#endif
     if(FAILED(apartment.result)){
         std::lock_guard lock(c.mutex);lose(c,hr_error(apartment.result,"RoInitialize(MTA)"),DM_BACKEND_FAILURE);
         c.initial_done=true;c.worker_finished=true;kick(c);return;

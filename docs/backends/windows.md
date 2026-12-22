@@ -2,13 +2,14 @@
 
 **Qualification status:** initial implementation awaiting native x64 and arm64
 Windows CI, then real desktop virtual MIDI exchange. Portable policy tests
-passed on the Linux x64 implementation executor (1,268 assertions); this is
+passed on the Linux x64 implementation executor (1,268 assertions), as did
+the common native ABI regression (14,270 assertions); this is
 not compilation of WinRT code or evidence of Windows activation or I/O.
 
 ## Architecture and deployment
 
 - The neutral .NET 10 library and private C ABI v1 are unchanged. Windows builds
-  `DQD.MIDI.Native.dll` for x64 and ARM64; CMake uses MSVC C++17 and the
+  `DQD.MIDI.Native.dll` for x64 and ARM64; CMake uses MSVC C++20 and the
   Windows SDK's C++/WinRT projection and default ABI headers. The sole production
   export is `dqd_midi_get_api`; table flag zero; no WinMM or managed Windows
   projection in the backend. The standalone test consumer uses WinMM only

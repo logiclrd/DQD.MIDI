@@ -168,9 +168,13 @@ internal static class Program
             Compare(Read(second),[0x90,50,64],1,before,Stopwatch.GetTimestamp());
             Compare(Read(input),[0x90,50,64],(ulong)sequence.Length+1,before,Stopwatch.GetTimestamp());
             second.Dispose();
-            before=Stopwatch.GetTimestamp();srcA.Send(0xe0,3,17);
+            before=Stopwatch.GetTimestamp();srcA.Send(0xf8);srcA.Send(0xe0,3,17);
             Compare(Read(input),[0xe0,3,17],(ulong)sequence.Length+2,before,Stopwatch.GetTimestamp());
             Report("B2-T3","real WinMM -> classic WinRT input, seven families, duplicate burst, delayed QPC, independent input/context");
+            using var proc=Process.GetCurrentProcess();
+            proc.Refresh();
+            int handlesBefore=proc.HandleCount,threadsBefore=proc.Threads.Count;
+            var cycles=Stopwatch.StartNew();
             for(int i=0;i<100;i++){
                 using var cycle=independent.OpenInput(Endpoint(independent,a,MidiDirection.Input));
                 before=Stopwatch.GetTimestamp();srcA.Send(0xc0,(byte)i);
@@ -178,6 +182,8 @@ internal static class Program
                 Compare(Read(input),[0xc0,(byte)i],(ulong)(sequence.Length+3+i),before,Stopwatch.GetTimestamp());
                 cycle.Dispose();Check(cycle.Terminal?.Reason==TerminalReason.Closed,"close first terminal");
             }
+            proc.Refresh();
+            Console.WriteLine($"100 cycles elapsed={cycles.Elapsed}; process handles {handlesBefore}->{proc.HandleCount}; threads {threadsBefore}->{proc.Threads.Count} (process-wide measurements)");
             Report("B2-T7","100 real receive/open/close cycles with unaffected independent context; no native callback cessation claim");
             for(int i=0;i<2000;i++)srcA.Send(0xc0,(byte)(i&127));
             Until(()=>input.Terminal!=null,"capture saturation while paused");
@@ -208,8 +214,12 @@ internal static class Program
         Console.WriteLine("B2-T6: actual controlled native async barriers not exercised by this consumer");
         using var idle=Create();
         using var cancel=new CancellationTokenSource();
-        var version=idle.ActivityVersion;
-        var waiting=Task.Run(()=>Throws<OperationCanceledException>(()=>idle.WaitForActivity(version,cancel.Token)));
+        using var started=new ManualResetEventSlim();
+        var waiting=Task.Run(()=>Throws<OperationCanceledException>(()=>{
+            started.Set();
+            while(true)idle.WaitForActivity(idle.ActivityVersion,cancel.Token);
+        }));
+        Check(started.Wait(Timeout),"activity waiter started");
         cancel.Cancel();Check(waiting.Wait(Timeout),"activity cancellation completes");
     }
     private static void Topology(MidiContext c,string a,string b) {

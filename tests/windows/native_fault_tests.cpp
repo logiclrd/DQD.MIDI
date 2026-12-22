@@ -23,6 +23,20 @@ struct Context {
     }
     ~Context(){if(ptr)destroy(ptr);}
     Core& core(){return *ptr->state;}
+    void verify_shutdown(){
+        shutdown(ptr);ptr->worker.join();
+        auto& c=core();
+        check(c.worker_finished,"owner joined");
+        check(c.stop_ack[0]&&c.stop_ack[1],"actual Stopped acknowledgments");
+        check(!c.cleanup_error.domain,"native cleanup diagnostic");
+        check(!ptr->watchers[0].object&&!ptr->watchers[1].object,"watchers released");
+        for(auto& n:ptr->native)check(!n.gen&&!n.pending()&&!n.input&&!n.output,"native route reclaimed");
+        std::cout<<"actual owner RoInitialize=0x"<<std::hex<<ptr->test_init_result
+            <<"; CoGetApartmentType=0x"<<ptr->test_apartment_result<<std::dec
+            <<"; apartment="<<ptr->test_apartment<<"; qualifier="<<ptr->test_qualifier
+            <<"; Stopped acknowledged both directions; provider-held tickets="<<tickets.load()<<'\n';
+        check(SUCCEEDED(ptr->test_init_result)&&SUCCEEDED(ptr->test_apartment_result)&&ptr->test_apartment==APTTYPE_MTA,"actual owner MTA");
+    }
 };
 void arm(dm_context& ctx,TestPhase phase) {
     auto& c=*ctx.state;std::lock_guard lock(c.mutex);
@@ -156,6 +170,7 @@ int main(int argc,char** argv) {
             std::cout<<"B2-T1: PASS injected partial start and fresh actual watcher create\n";
             if(argc==2)actual_pending(ctx,argv[1]);
             else std::cout<<"B2-T6: UNEXERCISED (no explicitly selected virtual fixture)\n";
+            ctx.verify_shutdown();
         }
         std::cout<<"native fault tests PASS; assertions="<<assertions<<"; provider-held tickets at exit="<<tickets.load()<<"\n";
         return 0;
