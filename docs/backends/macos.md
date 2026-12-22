@@ -636,3 +636,84 @@ polling, active discovery, or invented loss/restoration. Actual
 dynamic capability changes remain controlled-policy coverage and
 a documented provider limitation pending Arc Direction disposition;
 do not describe the strict provider modes as passed.
+
+
+## Sixth continuation — accepted provider limitations and granular recovery
+
+User ratification, following Arc Direction: stop testing virtual Function
+Block mutations in the hope of publication. Regard unavailable virtual
+provider state changes as accepted documented limitations. Permit an
+individual enumerated endpoint whose required property query fails
+(including hard errors other than -50) to be omitted, exactly as a file
+can disappear between directory enumeration and access. Preserve
+independently validated endpoints and give the consumer a fresh retry.
+
+At `f065fd3e896bf7d3766ceedb885eba79f38e08db`, actual
+[15 Intel](https://github.com/logiclrd/DQD.MIDI/actions/runs/51192871541/job/158116151270),
+[26 Intel](https://github.com/logiclrd/DQD.MIDI/actions/runs/51192871541/job/158116151248)
+and [26 ARM64](https://github.com/logiclrd/DQD.MIDI/actions/runs/51192871541/job/158116151375)
+ran the new test modes. Discovery was successful (Unknown/addressability
+on 15; positive direction on 26), and all three observed real GroupLost
+on both static endpoint routes, with unrelated route surviving. 15 Intel
+and 26 ARM64 completed actual restore/reopen and second-notice checks.
+Their final context recreation failed on -50 querying the disappeared
+virtual source after provider exit; 26 Intel discovery failed at the
+same final recreation and notice mode failed on an unmatched sibling
+disappearance during cleanup. No false test pass: those overall ordinary
+consumer modes failed, distinctly from the already accepted strict
+provider mutation failures. Other ordinary consumer modes and actual
+resource checks passed in each executed job (1653,1648,1665 assertions
+respectively); 15 ARM64 canceled before execution.
+
+The current implementation changes the local observation policy:
+
+- Required per-endpoint/ancestor query failure excludes that ref only.
+  No literal zero-ref or changing count/duplicate-list case is mistaken
+  for a stable full list; those still have bounded whole-list
+  reconciliation. If an exact failed observation exists in any active
+  context, native ingress fences it (retaining native status) before a
+  later successful query can issue a new presence. A stable scan with
+  hard omissions may return an authoritative inventory of the validated
+  endpoints with a nonfatal observer diagnostic on the first omission.
+  The terminal for the affected previously observed route includes the
+  error; other routes stay live. A new successful observation cannot
+  resurrect a retired selection. Unnotified definite disappearance or
+  parent change retires that exact presence; fresh appearance gets fresh
+  tokens. Setup-only same final snapshots without exact evidence and
+  genuinely unassociated history loss remain explicitly nonauthoritative.
+- Raw CoreMIDI endpoints determine presence. UMP manager omission/removal
+  or changed masks are local group knowledge boundaries, not proof of
+  native endpoint removal. Reconcile observed changes even without a
+  matching function-block notification: affected group epochs retire,
+  absent/blocked associations expose Unknown, unaffected endpoints stay
+  live. Known native removal prevents a lagging manager cache from
+  authorizing the removed ref; once native reappearance or absence is
+  observed, the fresh raw selection may be attempted as Unknown, not
+  with stale masks from the old epoch.
+- Explicit Refresh on actual OS main performs a fresh Apple cache read
+  within the bounded native journal protocol before native inventory
+  reconciliation. Existing main-source work can be drained inline; no
+  nested loop, dispatcher wait, retained caller or periodic polling.
+  Off-main Refresh uses the copied mirror when valid; invalid mirror
+  requests one native main-loop recovery and reports HistoryLost until
+  retried. Actual main TryCreate can repair an invalid or pending mirror
+  before building the initial native inventory. Explicit Refresh can also
+  abandon a whole-list history uncertainty and build a fresh baseline
+  without waiting for missing lifecycle detail. New context/Refresh do
+  not resurrect terminal connections, and do not force system-wide
+  CoreMIDI rediscovery when Apple has not published a mutation.
+- The strict historical diagnostic modes and raw probe remain available
+  explicitly for future providers, but no longer execute as required CI
+  on the tested virtual provider. Ordinary required discovery has no
+  function-block mutation experiment. Actual metadata notification
+  retirement, stale guards, restore/reopen, fresh main-thread cache
+  refresh, ordinary native transport and lifecycle remain required.
+  No blanket continue-on-error for ordinary consumer failures.
+
+This is a deliberate narrow exception to the earlier specification's
+virtual-provider transition requirement, not a general all-Unknown
+implementation or a waiver of real basic MIDI reliability. Hardware,
+older-OS breadth, uninducible native faults and nonobservable provider
+history remain explicit deferrals. User needs no further hardware or
+function-block mutation tests. Current expanded controlled/actual
+qualification is automated; macOS build/execution awaits hosted CI.

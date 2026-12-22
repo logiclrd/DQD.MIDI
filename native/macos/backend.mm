@@ -47,7 +47,7 @@ struct Core : State<DataCapacity,ControlCapacity> {
     MIDIEndpointRef unstable_ref=0;uint32_t unstable_direction=0;
     uint64_t unstable_epoch=0;
     int64_t unstable_deadline=0;
-    dm_error unstable_error{};
+    dm_error unstable_error{},scan_warning{};
     Anchor* anchor=nullptr;
 };
 std::atomic<unsigned> tickets{0};
@@ -122,11 +122,12 @@ namespace {
 // Plain immutable-value snapshot; never store Obj-C cache objects here.
 // A blocked ref was observed removed by one of the two feeds, and must
 // not borrow metadata from the other feed's lagging snapshot.
-enum class MetaBlock : unsigned { None, NativeRemoved, ManagerRemoved };
+enum class MetaBlock : unsigned { None, NativeRemoved, NativeReappeared, ManagerRemoved };
 struct MetaEntry {
     MIDIEndpointRef ref=0; uint32_t direction=0,supported=0,unsupported=0;
     MetaBlock blocked=MetaBlock::None;
     uint64_t native_removal=0;
+    bool cache_present=true;
 };
 using Metadata=std::array<MetaEntry,DM_MAX_ENDPOINTS*2>;
 MetaEntry* meta_find(Metadata& m,MIDIEndpointRef ref,uint32_t dir) noexcept {
@@ -214,7 +215,7 @@ bool relevant_type(uint32_t type) noexcept {
 }
 bool detailed(NoticeKind k) noexcept {return k!=NoticeKind::Setup&&k!=NoticeKind::Invalid&&k!=NoticeKind::IOError;}
 bool affects(const Notice& note,const Candidate& p) noexcept {
-    if(note.kind==NoticeKind::Group&&endpoint_type(note.type))
+    if(endpoint_type(note.type))
         return p.physical.key==note.object&&p.physical.info.direction==
             ((note.type&~uint32_t(kMIDIObjectType_ExternalMask))==kMIDIObjectType_Source?DM_INPUT:DM_OUTPUT);
     return associated(p,note.object) ||
@@ -263,7 +264,16 @@ void ingress_locked(Registry& registry,Notice note) noexcept {
                                     o->info.selection[group]=selectable(o->info,group)?c.next++:0;
                                 change(c,DM_UPSERT,o->info);
                             }
-                        } else remove_observation(c,p.physical.key,p.physical.info.direction);
+                        } else {
+                            if(note.kind==NoticeKind::Removed&&note.error){
+                                if(auto* o=observed(c,p.physical.key,p.physical.info.direction)){
+                                    auto error=os_error(note.error,"CoreMIDI endpoint query failed during enumeration");
+                                    for(auto& r:c.routes)if(r.gen&&r.presence==o->info.presence)
+                                        retire(r,DM_ROUTE_LOST,error,DM_OP_OBSERVER);
+                                }
+                            }
+                            remove_observation(c,p.physical.key,p.physical.info.direction);
+                        }
                     }
                 }
             }
@@ -309,9 +319,12 @@ void set_meta_pending_locked(Registry& r,bool pending) noexcept {
     }
 }
 void meta_fence_locked(Registry& r,MetaKind kind,MIDIEndpointRef source,MIDIEndpointRef destination) noexcept {
-    auto note_kind=kind==MetaKind::Removed?NoticeKind::Removed:NoticeKind::Group;
-    if(source)ingress_locked(r,{note_kind,source,0,kMIDIObjectType_Source});
-    if(destination)ingress_locked(r,{note_kind,destination,0,kMIDIObjectType_Destination});
+    // Even a manager removal describes the UMP cache, not necessarily
+    // removal of its underlying native source/destination. Native topology
+    // owns presence; conservatively retire the exact group selections.
+    (void)kind;
+    if(source)ingress_locked(r,{NoticeKind::Group,source,0,kMIDIObjectType_Source});
+    if(destination)ingress_locked(r,{NoticeKind::Group,destination,0,kMIDIObjectType_Destination});
 }
 [[maybe_unused]] bool queue_meta_locked(Registry& r,MetaEvent event) noexcept {
     // Always establish the barrier before returning to the posting thread,
@@ -332,11 +345,16 @@ void ingress(Notice note) noexcept {
     std::lock_guard registration(r->mutex);
     if(r->meta_serial!=UINT64_MAX)++r->meta_serial;
     else if(r->meta_source)metadata_loss_locked(*r,local_error(DM_HISTORY,"UMP/native notification serial exhausted"));
-    if(note.kind==NoticeKind::Removed&&endpoint_type(note.type)){
+    if((note.kind==NoticeKind::Removed||note.kind==NoticeKind::Added)&&endpoint_type(note.type)){
         const auto dir=(note.type&~uint32_t(kMIDIObjectType_ExternalMask))==kMIDIObjectType_Source?DM_INPUT:DM_OUTPUT;
         if(auto* entry=meta_find(r->metadata,note.object,dir)){
-            if(entry->blocked==MetaBlock::ManagerRemoved)*entry={};
-            else {entry->blocked=MetaBlock::NativeRemoved;entry->native_removal=r->meta_serial;}
+            if(note.kind==NoticeKind::Removed){
+                entry->blocked=MetaBlock::NativeRemoved;entry->native_removal=r->meta_serial;
+            }else if(entry->blocked==MetaBlock::NativeRemoved){
+                // The raw ref is selectable again, but don't borrow the
+                // previous incarnation's UMP metadata.
+                entry->blocked=MetaBlock::NativeReappeared;
+            }
         }
     }
     // When native endpoint history itself is invalid, cached association
@@ -466,7 +484,6 @@ bool copy_cache(Metadata& result,Identities& identities,NSMutableArray* pins,dm_
 // cache. Each exact event fences even when its final masks are equal.
 void apply_metadata_batch(Registry& r,Metadata next,const ResolvedMeta* events,unsigned count) noexcept {
     auto old=r.metadata;
-    const bool had_baseline=r.metadata_valid;
     auto last=[&](const MetaEntry& item)->const ResolvedMeta* {
         for(unsigned i=count;i>0;--i){const auto& e=events[i-1];
             if(item.direction==DM_INPUT?item.ref==e.source:item.ref==e.destination)return &e;
@@ -477,33 +494,27 @@ void apply_metadata_batch(Registry& r,Metadata next,const ResolvedMeta* events,u
         auto* new_item=meta_find(next,item.ref,item.direction);
         const auto* event=last(item);
         const bool added=event&&event->kind==MetaKind::Added;
-        const bool removed=event&&event->kind==MetaKind::Removed;
-        if(had_baseline&&new_item&&item.blocked==MetaBlock::None&&!event&&
-           (item.supported!=new_item->supported||item.unsupported!=new_item->unsupported)){
-            metadata_loss_locked(r,local_error(DM_HISTORY,"UMP directional knowledge changed without an associated notification"));return;
-        }
-        if(item.blocked==MetaBlock::NativeRemoved&&new_item&&!(added&&event->serial>item.native_removal)){
+        if(new_item&&(item.blocked==MetaBlock::NativeRemoved||
+           (item.blocked==MetaBlock::NativeReappeared&&!(added&&event->serial>item.native_removal)))){
             new_item->blocked=item.blocked;new_item->native_removal=item.native_removal;
         }
-        if(item.blocked==MetaBlock::ManagerRemoved&&!added){
-            if(new_item)new_item->blocked=item.blocked;
-            else if(!meta_insert(next,item)){metadata_loss_locked(r,local_error(DM_CAPACITY,"UMP removal journal capacity"));return;}
+        if(new_item&&item.blocked==MetaBlock::ManagerRemoved&&!added)new_item->blocked=item.blocked;
+        if(!new_item&&item.blocked==MetaBlock::NativeRemoved){
+            auto marker=item;marker.cache_present=false;
+            if(!meta_insert(next,marker)){metadata_loss_locked(r,local_error(DM_CAPACITY,"UMP native disappearance marker capacity"));return;}
         }
-        if(had_baseline&&!new_item&&item.blocked==MetaBlock::None){
-            if(!removed){
-                metadata_loss_locked(r,local_error(DM_HISTORY,"Unexplained disappearance from UMP metadata cache"));return;
-            }
-            auto blocked=item;blocked.blocked=MetaBlock::ManagerRemoved;
-            if(!meta_insert(next,blocked)){metadata_loss_locked(r,local_error(DM_CAPACITY,"UMP removal marker capacity"));return;}
+        if(!new_item&&item.blocked==MetaBlock::None){
+            // Missing cache entry means Unknown group knowledge, not a proof
+            // of native removal. Invalidate only this exact association.
+            auto type=uint32_t(item.direction==DM_INPUT?kMIDIObjectType_Source:kMIDIObjectType_Destination);
+            ingress_locked(r,{NoticeKind::Group,item.ref,0,type,0,true,0,0});
         }
     }
     for(auto& item:next)if(item.ref){
         const auto* event=last(item);
         if(event&&event->kind==MetaKind::Removed){
-            const auto* previous=meta_find(old,item.ref,item.direction);
-            if(previous&&previous->blocked==MetaBlock::NativeRemoved){
-                item.blocked=MetaBlock::NativeRemoved;item.native_removal=previous->native_removal;
-            }else item.blocked=MetaBlock::ManagerRemoved;
+            if(item.blocked!=MetaBlock::NativeRemoved&&item.blocked!=MetaBlock::NativeReappeared)
+                item.blocked=MetaBlock::ManagerRemoved;
         }
     }
     // Fence resolved events in ingress order. Known identities were already
@@ -516,10 +527,11 @@ void apply_metadata_batch(Registry& r,Metadata next,const ResolvedMeta* events,u
         const bool changed=!previous||previous->supported!=item.supported||previous->unsupported!=item.unsupported||previous->blocked!=item.blocked;
         if(!changed&&!last(item))continue;
         auto type=uint32_t(item.direction==DM_INPUT?kMIDIObjectType_Source:kMIDIObjectType_Destination);
-        if(item.blocked==MetaBlock::ManagerRemoved)
-            ingress_locked(r,{NoticeKind::Removed,item.ref,0,type});
-        else if(item.blocked==MetaBlock::None)
-            ingress_locked(r,{NoticeKind::Group,item.ref,0,type,0,true,item.supported,item.unsupported});
+        // A changed copied mask (even without a matching event) is now
+        // observed and fenced locally. A blocked metadata association
+        // exposes Unknown, never guessed capabilities for a new incarnation.
+        ingress_locked(r,{NoticeKind::Group,item.ref,0,type,0,true,
+            item.blocked==MetaBlock::None?item.supported:0u,item.blocked==MetaBlock::None?item.unsupported:0u});
     }
 }
 // Controlled tests use the same batch transition without any Objective-C objects.
@@ -630,18 +642,10 @@ void drain_metadata(Registry& r,bool initial=false) noexcept {
             NSMutableArray* pins=[NSMutableArray array];
             dm_error copy_error{};
             const bool copied=copy_cache(next,ids,pins,copy_error);
-            // An event naming a nonremoved endpoint must be reflected in
-            // the resulting cache unless a later exact removal explains it.
-            bool missing=false;
-            if(copied&&!lost)for(unsigned i=0;i<used;++i)if(resolved[i].kind!=MetaKind::Removed){
-                const auto& item=resolved[i];
-                for(auto ref:{MetaEntry{item.source,DM_INPUT},MetaEntry{item.destination,DM_OUTPUT}})if(ref.ref&&!meta_find(next,ref.ref,ref.direction)){
-                    bool removed=false;
-                    for(unsigned j=i+1;j<used;++j)if(resolved[j].kind==MetaKind::Removed&&
-                        (ref.direction==DM_INPUT?ref.ref==resolved[j].source:ref.ref==resolved[j].destination))removed=true;
-                    if(!removed)missing=true;
-                }
-            }
+            // A resolved event is evidence of a group-history boundary,
+            // not evidence of a cache entry in the final observation.
+            // The provider may no longer disclose that ref; apply the
+            // exact fence and expose Unknown if missing.
             {
                 std::lock_guard guard(r.mutex);
                 if(r.meta_events.count||r.metadata_overflow||r.meta_serial!=serial){
@@ -655,17 +659,16 @@ void drain_metadata(Registry& r,bool initial=false) noexcept {
                     }
                     set_meta_pending_locked(r,false);return;
                 }
-                if(missing){lost=true;failure=local_error(DM_HISTORY,"UMP event absent from main-thread cache");}
                 if(lost||!copied)metadata_loss_locked(r,lost?failure:copy_error);
                 // After loss a fresh snapshot can support explicit Refresh,
                 // but must not resurrect existing observations or routes.
-                if(copied&&!missing&&!(initial&&lost)){
+                if(copied&&!(initial&&lost)){
                     apply_metadata_batch(r,next,resolved.data(),used);
                     r.identities=ids;
                 }
                 set_meta_pending_locked(r,false);
             }
-            if(copied&&!missing&&!(initial&&lost))objects->pins=pins;
+            if(copied&&!(initial&&lost))objects->pins=pins;
             return;
         }
       } @catch(NSException* exception) {
@@ -719,6 +722,39 @@ dm_status initialize_metadata(dm_error* error) noexcept {
 #endif
     *error=local_error(DM_FAILED,"UMP manager runtime requires SDK support unavailable in this build");return DM_FAILED;
 }
+// Explicit user refresh on actual OS main takes a new Apple cache
+// observation. Other threads never wait on main while holding transport or
+// application gates; if recovery is needed, request one bounded main drain.
+dm_status refresh_metadata_cache(dm_error* e,bool only_if_invalid) noexcept {
+#ifdef DM_HAS_UMP_METADATA
+    if(@available(macOS 15.0,*)){
+        auto* r=registry();if(!r){*e=local_error(DM_FAILED,"UMP metadata registry unavailable");return DM_FAILED;}
+        bool on_main=pthread_main_np()!=0;
+        {
+            std::lock_guard guard(r->mutex);
+            if(r->metadata_pending&&!on_main){*e=local_error(DM_HISTORY,"CoreMIDI main-thread metadata reconciliation pending");return DM_HISTORY;}
+            if(!r->metadata_pending&&r->metadata_valid&&(only_if_invalid||!on_main))return DM_OK;
+            if(!r->meta_source){*e=local_error(DM_HISTORY,"UMP metadata observer unavailable");return DM_HISTORY;}
+            // Actual main may service an already pending inbox inline,
+            // without pumping the host loop or waiting for its own source.
+            if(!r->metadata_pending)set_meta_pending_locked(*r,true);
+            if(!on_main){
+                CFRunLoopSourceSignal(r->meta_source);CFRunLoopWakeUp(r->meta_loop);
+                *e=local_error(DM_HISTORY,"UMP metadata recovery requested; service OS main and retry refresh");
+                return DM_HISTORY;
+            }
+        }
+        drain_metadata(*r);
+        std::lock_guard guard(r->mutex);
+        if(!r->metadata_pending&&r->metadata_valid)return DM_OK;
+        *e=r->metadata_error.domain?r->metadata_error:local_error(DM_HISTORY,"CoreMIDI main-thread metadata reconciliation pending");
+        return DM_HISTORY;
+    }
+#else
+    (void)e;(void)only_if_invalid;
+#endif
+    return DM_OK;
+}
 bool integer(MIDIObjectRef object,CFStringRef property,SInt32& value,dm_error& e) noexcept {
     value=0;
     auto rc=MIDIObjectGetIntegerProperty(object,property,&value);
@@ -748,78 +784,148 @@ bool label(MIDIEndpointRef ref,dm_endpoint& p,dm_error& e) noexcept {
     if(n<0||n>=int(DM_TEXT)){e=local_error(DM_FAILED,"format CoreMIDI endpoint detail");return false;}
     p.detail_length=uint32_t(n);return true;
 }
-struct ScanEvidence {
-    bool unstable=false;MIDIEndpointRef ref=0;uint32_t direction=0;
+struct ScanOmission {
+    MIDIEndpointRef ref=0;uint32_t direction=0;OSStatus error=0;
+    const char* stage=nullptr;
+    dm_error diagnostic() const noexcept {
+        char detail[192]{};
+        std::snprintf(detail,sizeof detail,"%s: omitted %s ref=%u (unusable during enumeration)",stage,
+            direction==DM_INPUT?"source":"destination",unsigned(ref));
+        return os_error(error,detail);
+    }
 };
-bool vanished(OSStatus error) noexcept {return error==kMIDIObjectNotFound||error==-50;}
+struct ScanEvidence {
+    // Whole-list changes still require reconciliation. Individual failed
+    // queries do not: record bounded exact omissions and keep scanning.
+    bool unstable=false;MIDIEndpointRef ref=0;uint32_t direction=0;
+    std::array<ScanOmission,2048> omissions{};
+    struct Seen {MIDIEndpointRef ref;uint32_t direction;};
+    std::array<Seen,2048> seen{};
+    unsigned omitted=0,seen_count=0;
+    bool contains(MIDIEndpointRef key,uint32_t dir) const noexcept {
+        for(unsigned i=0;i<seen_count;++i)if(seen[i].ref==key&&seen[i].direction==dir)return true;
+        return false;
+    }
+    void omit(MIDIEndpointRef key,uint32_t dir,OSStatus error,const char* stage) noexcept {
+        // Each of two enumerations has a hard 1024-entry bound.
+        if(omitted<omissions.size())omissions[omitted++]={key,dir,error,stage};
+    }
+    const ScanOmission* find_omission(uint64_t key,uint32_t dir) const noexcept {
+        for(unsigned i=0;i<omitted;++i)if(omissions[i].ref==key&&omissions[i].direction==dir)return &omissions[i];
+        return nullptr;
+    }
+};
 bool scan(Candidates& out,dm_error& e,ScanEvidence& evidence) noexcept {
-    size_t used=0;Metadata metadata{};
+    size_t used=0;Metadata metadata{};uint64_t serial=0;
     {
         auto* r=registry();if(!r){e=local_error(DM_FAILED,"CoreMIDI registry unavailable");return false;}
         std::lock_guard lock(r->mutex);
         if(r->metadata_pending){e=local_error(DM_HISTORY,"CoreMIDI main-thread metadata reconciliation pending");return false;}
         if(!r->metadata_valid){e=r->metadata_error;return false;}
-        metadata=r->metadata;
+        metadata=r->metadata;serial=r->meta_serial;
     }
     @autoreleasepool {
         for(uint32_t dir:{DM_INPUT,DM_OUTPUT}){
             auto count=dir==DM_INPUT?MIDIGetNumberOfSources():MIDIGetNumberOfDestinations();
-            // Bound work even when most native objects are ineligible.
             if(count>1024){e=local_error(DM_CAPACITY,"CoreMIDI enumerated endpoint capacity");return false;}
             for(ItemCount i=0;i<count;++i){
                 auto ref=dir==DM_INPUT?MIDIGetSource(i):MIDIGetDestination(i);
-                if(!ref){e=local_error(DM_HISTORY,"CoreMIDI enumeration returned zero ref");evidence={true,0,dir};return false;}
-                auto failure=[&](OSStatus status,const char* operation){
-                    if(vanished(status)){
-                        evidence={true,ref,dir};char detail[192]{};
-                        std::snprintf(detail,sizeof detail,"%s: enumerated %s ref=%u vanished or invalid",operation,dir==DM_INPUT?"source":"destination",unsigned(ref));
-                        e=os_error(status,detail);
-                    }else e=os_error(status,operation);
-                    return false;
-                };
+                if(!ref){
+                    // The indexed list itself changed (not an individually
+                    // failed object). Rescan under the whole-list policy.
+                    e=local_error(DM_HISTORY,"CoreMIDI enumeration returned zero ref");
+                    evidence.unstable=true;evidence.direction=dir;return false;
+                }
+                evidence.seen[evidence.seen_count++]={ref,dir};
+                auto omit=[&](OSStatus status,const char* stage){evidence.omit(ref,dir,status,stage);};
                 Candidate item{};item.physical.key=ref;item.physical.info.direction=dir;
                 auto rc=MIDIEndpointGetEntity(ref,&item.entity);
                 if(rc){
-                    // Virtual endpoints may have no owning entity. Validate
-                    // the exact enumerated object independently; a vanished
-                    // ref is not evidence of a legitimate parentless endpoint.
-                    if(rc!=kMIDIObjectNotFound||item.entity)return failure(rc,"MIDIEndpointGetEntity");
+                    // Legitimate parentless virtual endpoints are common.
+                    // Validate the exact object; never treat a failed probe
+                    // as proof of eligibility or discard unrelated entries.
+                    if(rc!=kMIDIObjectNotFound||item.entity){omit(rc,"MIDIEndpointGetEntity");continue;}
                     SInt32 uid=0;
                     auto probe=MIDIObjectGetIntegerProperty(ref,kMIDIPropertyUniqueID,&uid);
-                    if(probe)return failure(probe,"Validate parentless CoreMIDI endpoint");
+                    if(probe){omit(probe,"Validate parentless CoreMIDI endpoint");continue;}
                 }
                 if(item.entity){
                     rc=MIDIEntityGetDevice(item.entity,&item.device);
-                    if(rc)return failure(rc,"MIDIEntityGetDevice");
+                    if(rc){omit(rc,"MIDIEntityGetDevice");continue;}
                 }
                 bool eligible=true;
                 if(!eligibility(ref,eligible,e)||!eligibility(item.entity,eligible,e)||!eligibility(item.device,eligible,e)){
-                    if(e.domain==DM_DOMAIN_OSSTATUS&&vanished(OSStatus(e.code)))evidence={true,ref,dir};
-                    return false;
+                    if(e.domain!=DM_DOMAIN_OSSTATUS)return false;
+                    omit(OSStatus(e.code),"Query CoreMIDI endpoint/parent eligibility");e={};continue;
                 }
                 if(!eligible)continue;
+                // Check labels before enforcing the eligible inventory cap:
+                // an unusable ref is not an eligible endpoint.
+                if(!label(ref,item.physical.info,e)){
+                    if(e.domain!=DM_DOMAIN_OSSTATUS)return false;
+                    omit(OSStatus(e.code),"Query CoreMIDI endpoint label/identity");e={};continue;
+                }
+                if(auto* meta=meta_find(metadata,ref,dir);meta&&meta->blocked==MetaBlock::NativeRemoved)continue;
                 if(used==out.size()){e=local_error(DM_CAPACITY,"CoreMIDI eligible endpoint capacity");return false;}
                 for(size_t j=0;j<used;++j)if(out[j].physical.key==ref&&out[j].physical.info.direction==dir){
-                    e=local_error(DM_HISTORY,"Duplicate ref during CoreMIDI enumeration");return false;
-                }
-                if(!label(ref,item.physical.info,e)){
-                    if(e.domain==DM_DOMAIN_OSSTATUS&&vanished(OSStatus(e.code)))evidence={true,ref,dir};
-                    return false;
+                    e=local_error(DM_HISTORY,"Duplicate ref during CoreMIDI enumeration");
+                    evidence.unstable=true;evidence.direction=dir;return false;
                 }
                 item.physical.info.addressable=65535; // backend UMP encoding capability only
+                // The native source/destination list controls presence. A
+                // manager tombstone can only suppress stale group knowledge.
                 if(auto* meta=meta_find(metadata,ref,dir)){
-                    if(meta->blocked==MetaBlock::ManagerRemoved)continue;
-                    if(meta->blocked==MetaBlock::NativeRemoved){e=local_error(DM_HISTORY,"Native ref reappeared before UMP removal reconciled");return false;}
-                    item.physical.info.supported=meta->supported;item.physical.info.unsupported=meta->unsupported;
+                    if(meta->blocked==MetaBlock::None){
+                        item.physical.info.supported=meta->supported;item.physical.info.unsupported=meta->unsupported;
+                    }
                 }
                 out[used++]=item;
             }
             if(count!=(dir==DM_INPUT?MIDIGetNumberOfSources():MIDIGetNumberOfDestinations())){
-                e=local_error(DM_HISTORY,"CoreMIDI enumeration count changed");evidence={true,0,dir};return false;
+                e=local_error(DM_HISTORY,"CoreMIDI enumeration count changed");
+                evidence.unstable=true;evidence.direction=dir;return false;
             }
         }
     }
-    return true;
+    // A shifting enumeration can report the same ref twice, once failed.
+    // Do not publish an association which failed independent verification.
+    for(auto& item:out)if(item.physical.key&&evidence.find_omission(item.physical.key,item.physical.info.direction))item={};
+    // A failed exact query is local disappearance evidence shared by all
+    // current contexts. Fence any still-live observation once; repeated
+    // stale enumeration with no observation does not generate more events.
+    {
+        auto* r=registry();std::lock_guard registration(r->mutex);
+        if(r->meta_serial==serial&&!r->metadata_pending){
+            // A completed raw observation establishes absence of a removed
+            // ref once it leaves the raw list. Do not retain stale metadata
+            // forever or attach it to a future raw reappearance.
+            for(auto& item:r->metadata)if(item.ref&&item.blocked==MetaBlock::NativeRemoved&&
+                !evidence.contains(item.ref,item.direction)){
+                if(item.cache_present)item.blocked=MetaBlock::NativeReappeared;
+                else item={};
+            }
+            for(unsigned i=0;i<evidence.omitted;++i){
+                const auto& failure=evidence.omissions[i];
+                bool live=false;
+                for(auto* ctx:r->contexts)if(ctx){
+                    std::lock_guard lock(ctx->core->mutex);
+                    if(observed(*ctx->core,failure.ref,failure.direction)){live=true;break;}
+                }
+                if(auto* meta=meta_find(r->metadata,failure.ref,failure.direction);
+                    meta&&meta->blocked==MetaBlock::None){
+                    // Query failed: subsequent successful native selection
+                    // must not inherit this metadata from an old ref era.
+                    meta->blocked=MetaBlock::NativeReappeared;
+                    meta->native_removal=r->meta_serial;
+                }
+                if(live){
+                    auto type=uint32_t(failure.direction==DM_INPUT?kMIDIObjectType_Source:kMIDIObjectType_Destination);
+                    ingress_locked(*r,{NoticeKind::Removed,failure.ref,0,type,failure.error});
+                }
+            }
+        }
+    }
+    e={};return true;
 }
 const Candidate* find(const Candidates& items,uint64_t key,uint32_t direction) noexcept {
     for(auto& p:items)if(p.physical.key==key&&p.physical.info.direction==direction)return &p;
@@ -854,6 +960,13 @@ bool matching_history(const Core& c) noexcept {
     }
     return false;
 }
+void retire_observed_endpoint(Core& c,uint64_t key,uint32_t dir,dm_error error={}) noexcept {
+    if(auto* o=observed(c,key,dir)){
+        if(error.domain)for(auto& r:c.routes)if(r.gen&&r.presence==o->info.presence)
+            retire(r,DM_ROUTE_LOST,error,DM_OP_OBSERVER);
+        remove_observation(c,key,dir);
+    }
+}
 // Worker-only. Ingress epochs fence the snapshot; never turn a final scan
 // after unexplained history into proof of continuity.
 template<class Scan>
@@ -867,6 +980,12 @@ dm_status reconcile_using(Core& c,bool explicit_refresh,dm_error* e,Scan&& read_
             if(c.observer_failed){*e=c.history_error;return DM_HISTORY;}
             if(!c.valid)c.unstable=false;
             if(!c.valid&&!c.initial&&!explicit_refresh){c.dirty=false;c.notices.clear();*e=c.history_error;return DM_HISTORY;}
+            if(c.unstable&&explicit_refresh){
+                // User explicitly requests a fresh observation rather than
+                // waiting for missing old history. Retire old selections,
+                // then take a new baseline; never certify the old epochs.
+                invalidate(c,DM_HISTORY_LOST,c.unstable_error);c.notices.clear();c.unstable=false;
+            }
             if(c.unstable){
                 const bool expired=timestamp()>=c.unstable_deadline;
                 if(!matching_history(c)){
@@ -891,6 +1010,7 @@ dm_status reconcile_using(Core& c,bool explicit_refresh,dm_error* e,Scan&& read_
         if(c.metadata_pending){*e=local_error(DM_HISTORY,"CoreMIDI main-thread metadata reconciliation pending");return DM_HISTORY;}
         if(c.ingress!=epoch)continue;
         if(!success){
+            if(evidence&&evidence->unstable&&(c.initial||(explicit_refresh&&!c.valid))&&attempt<7)continue;
             if(evidence&&evidence->unstable&&c.valid&&!c.initial&&
                 (!c.unstable||timestamp()<c.unstable_deadline)){
                 if(!c.unstable){
@@ -912,47 +1032,54 @@ dm_status reconcile_using(Core& c,bool explicit_refresh,dm_error* e,Scan&& read_
         if(c.observer_failed){*e=c.history_error;return DM_HISTORY;}
         bool recovering=!c.valid||c.initial;
         if(!recovering){
-            bool setup=false, detail=false;
-            auto journal=c.notices;
-            Notice note{};
+            bool setup=false,detail=false,localized=evidence&&evidence->omitted;
+            auto journal=c.notices;Notice note{};
             while(journal.pop(note)){setup|=note.kind==NoticeKind::Setup;detail|=detailed(note.kind);}
-            const char* unexplained=setup&&!detail?"CoreMIDI setup-only notification batch":nullptr;
-            auto explain=[&](const char* reason){if(!unexplained)unexplained=reason;};
-            // Check observed identities against the detailed ingress effects.
+            // A completed scan is a fresh observation of each usable ref.
+            // Missing objects and changed parent association are exact
+            // local discontinuities, even if CoreMIDI omitted a notification.
             for(auto& o:c.observed)if(o.key){
-                const auto* old=find(c.inventory,o.key,o.info.direction);
-                const auto* newer=find(next,o.key,o.info.direction);
-                if(!newer||!old||old->entity!=newer->entity||old->device!=newer->device)
-                    explain("CoreMIDI disappearance or parent change without matching lifecycle notice");
-                else if(old->physical.info.supported!=newer->physical.info.supported||
+                const auto key=o.key;auto dir=o.info.direction;
+                const auto* old=find(c.inventory,key,dir);
+                const auto* newer=find(next,key,dir);
+                if(!newer||!old||old->entity!=newer->entity||old->device!=newer->device){
+                    auto* omitted=evidence?evidence->find_omission(key,dir):nullptr;
+                    retire_observed_endpoint(c,key,dir,omitted?omitted->diagnostic():dm_error{});
+                    localized=true;
+                    if(!c.valid)break;
+                }else if(old->physical.info.supported!=newer->physical.info.supported||
                         old->physical.info.unsupported!=newer->physical.info.unsupported){
                     bool explained=false;journal=c.notices;
                     while(journal.pop(note))if(note.kind==NoticeKind::Group&&affects(note,*newer))explained=true;
-                    if(!explained)explain("CoreMIDI group masks changed without matching metadata notice");
+                    if(!explained){
+                        // The provider supplied different knowledge without
+                        // history. Retire the exact selections, not siblings.
+                        for(auto& r:c.routes)if(r.gen&&r.presence==o.info.presence)retire(r,DM_GROUP_LOST);
+                        if(c.next>UINT64_MAX-16){invalidate(c,DM_HISTORY_LOST);break;}
+                        for(unsigned group=0;group<16;++group)o.info.selection[group]=selectable(newer->physical.info,group)?c.next++:0;
+                        o.info.supported=newer->physical.info.supported;o.info.unsupported=newer->physical.info.unsupported;
+                        change(c,DM_UPSERT,o.info);
+                        localized=true;if(!c.valid)break;
+                    }
                 }
             }
-            for(const auto& p:next)if(p.physical.key&&!observed(c,p.physical.key,p.physical.info.direction)){
-                bool explained=false;
-                journal=c.notices;
-                while(journal.pop(note))if(detailed(note.kind)&&affects(note,p))explained=true;
-                if(!explained)explain("CoreMIDI appearance without matching lifecycle notice");
-            }
-            // A short-lived Added ref that disappeared before the scan cannot
-            // be given a trustworthy eligible observation from final state.
-            journal=c.notices;
-            while(journal.pop(note))if(note.kind==NoticeKind::Added&&endpoint_type(note.type)){
-                bool present=false;
-                for(const auto& p:next)if(p.physical.key==note.object)present=true;
-                auto later=journal;Notice remove{};
-                while(later.pop(remove))if(remove.kind==NoticeKind::Removed&&remove.object==note.object&&!present)
-                    explain("CoreMIDI transient Add/Remove before reconciliation");
-            }
-            if(unexplained){
-                invalidate(c,DM_HISTORY_LOST,local_error(DM_HISTORY,unexplained));
+            if(c.valid)for(const auto& p:next)if(p.physical.key&&!observed(c,p.physical.key,p.physical.info.direction))
+                localized=true; // new observation always receives a fresh identity
+            if(!c.valid){
                 c.dirty=false;c.notices.clear();*e=c.history_error;return DM_HISTORY;
+            }
+            // Setup-only, equal final scans without any exact observation
+            // are still ambiguous. Do not claim unseen continuity.
+            if(setup&&!detail&&!localized){
+                invalidate(c,DM_HISTORY_LOST,local_error(DM_HISTORY,"CoreMIDI setup-only notification batch"));
+                if(!explicit_refresh){c.dirty=false;c.notices.clear();*e=c.history_error;return DM_HISTORY;}
+                // A user-requested refresh can use this stable scan as a new
+                // baseline, after explicitly losing all unproven old epochs.
+                recovering=true;
             }
         }
         c.valid=true;c.history_error={};
+        c.scan_warning=evidence&&evidence->omitted?evidence->omissions[0].diagnostic():dm_error{};
         for(const auto& item:next)if(item.physical.key){
             auto* old=observed(c,item.physical.key,item.physical.info.direction);
             if(!old||!same_metadata(old->info,item.physical.info)){
@@ -1242,6 +1369,7 @@ dm_status DM_CALL create(dm_context** result,dm_error* e) noexcept {
     auto status=prerequisite(e);if(status!=DM_OK)return status;
     Anchor* anchor=nullptr;status=require_process(&anchor,e);
     if(status!=DM_OK)return status;
+    status=refresh_metadata_cache(e,true);if(status!=DM_OK)return status;
     std::unique_ptr<dm_context> ctx;
     try {ctx=std::make_unique<dm_context>();ctx->core=std::make_shared<Core>();}
     catch(...) {*e=local_error(DM_FAILED,"allocate CoreMIDI context");return DM_FAILED;}
@@ -1295,10 +1423,12 @@ dm_status DM_CALL snapshot(dm_context* ctx,dm_snapshot* out,dm_endpoint* endpoin
         return DM_OK;
     }
     for(auto& o:c.observed)if(o.key){if(out->count==cap)return DM_CAPACITY;endpoints[out->count++]=o.info;}
+    *e=c.scan_warning;
     return DM_OK;
 }
 dm_status DM_CALL refresh(dm_context* ctx,dm_error* e) noexcept {
-    dm_status status=DM_HISTORY;
+    auto status=refresh_metadata_cache(e,false);if(status!=DM_OK)return status;
+    status=DM_HISTORY;
     auto job=[&]() noexcept {status=reconcile(*ctx->core,true,e);};
     if(!ctx->anchor->invoke(job))*e=local_error(DM_HISTORY,"CoreMIDI worker unavailable");
     return status;

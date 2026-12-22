@@ -105,7 +105,12 @@ internal static class Program
         Check(input.Detail!=unaffected.Detail);
         Fixture.Flags(a,32);
         Check(a.GetInventory().Endpoints[^1].SamePresenceAs(input));
+        Fixture.Flags(a,128);
+        var withWarning=a.GetInventory();
+        Check(withWarning.IsAuthoritative&&withWarning.Endpoints.Length==3);
+        Check(withWarning.Diagnostic is { NativeCode:10, Operation:"observer" });
         Fixture.Flags(a,0);
+        Check(a.GetInventory().Diagnostic==null);
         Drain(a);Fixture.Upsert(a,1,MidiDirection.Input,"renamed");
         Check(Get(a,MidiDirection.Input,"renamed").SamePresenceAs(input));
         Throws<ArgumentException>(()=>b.OpenInput(input));Throws<ArgumentException>(()=>a.OpenOutput(input));

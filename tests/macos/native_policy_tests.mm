@@ -164,15 +164,21 @@ int main() {
         std::lock_guard guard(registry_state->mutex);
         apply_metadata(*registry_state,Metadata{},0,0,false,false);
     }
-    CHECK(!registry_state->metadata_valid&&!m.valid&&m.invalidation);
-    CHECK(route(m,restored)->terminal.reason==DM_HISTORY_LOST&&route(m,unaffected_route)->terminal.reason==DM_HISTORY_LOST);
+    CHECK(registry_state->metadata_valid&&m.valid);
+    CHECK(route(m,restored)->terminal.reason==DM_GROUP_LOST&&!route(m,unaffected_route)->terminal.reason);
+    snapshot[0].physical.info.supported=0;
+    CHECK(reconcile_using(m,true,&e,read_inventory)==DM_OK&&m.valid);
+    CHECK(observed(m,11,DM_INPUT)->info.presence==known.presence&&observed(m,11,DM_INPUT)->info.supported==0);
+    CHECK(reserve(m,known.presence,known.selection[3],DM_INPUT,3,&rejected)==DM_STALE);
     {
         std::lock_guard guard(registry_state->mutex);
         apply_metadata(*registry_state,supported,11,0,false,true);
     }
-    CHECK(registry_state->metadata_valid&&!m.valid);
+    snapshot[0].physical.info.supported=1u<<3;
+    CHECK(registry_state->metadata_valid&&m.valid);
     CHECK(reconcile_using(m,true,&e,read_inventory)==DM_OK&&m.valid);
-    CHECK(observed(m,11,DM_INPUT)->info.presence!=known.presence);
+    CHECK(observed(m,11,DM_INPUT)->info.presence==known.presence);
+    CHECK(observed(m,11,DM_INPUT)->info.selection[3]!=known.selection[3]&&!route(m,unaffected_route)->terminal.reason);
     // Simulate posting-thread ingress while actual main work has not run.
     // No synthetic ref is sent to CoreMIDI, and no handler waits for main.
     auto pending_known=observed(m,11,DM_INPUT)->info;
@@ -416,15 +422,15 @@ int main() {
     CHECK(z.invalidation&&z.lost.reason==DM_BACKEND_FAILURE);
     CHECK(reconcile_using(z,true,&e,empty_scan)==DM_OK&&z.valid);
     unregister_context(empty);
-    // Enumeration failure (-50) is neither absence nor grounds to
-    // ignore native detail. Wait for an exact observed lifecycle notice;
-    // no re-enumeration due to unrelated activity or a final equal snapshot.
+    // A changing whole-list count/zero-index is still not a stable scan.
+    // Wait for direction-matched native history; no recurring polling.
+    // Individually failed refs are tested separately below.
     dm_context race{};race.core=std::make_shared<Core>();race.core->anchor=&not_started;race.anchor=&not_started;CHECK(register_context(race));
     auto& h=*race.core;Candidates view{};view[0]=candidate(31,DM_INPUT);view[1]=candidate(32,DM_OUTPUT);
     bool fail=false;unsigned scans=0;ScanEvidence evidence{};
     auto unstable_scan=[&](Candidates& out,dm_error& error) noexcept {
         ++scans;
-        if(fail){evidence={true,31,DM_INPUT};error=os_error(-50,"controlled vanished enumerated source");return false;}
+        if(fail){evidence.unstable=true;evidence.direction=DM_INPUT;error=local_error(DM_HISTORY,"controlled changing source list");return false;}
         out=view;return true;
     };
     CHECK(reconcile_using(h,true,&e,unstable_scan,&evidence)==DM_OK);
@@ -447,13 +453,72 @@ int main() {
     CHECK(reconcile_using(h,false,&e,unstable_scan,&evidence)==DM_HISTORY&&scans==scan_count&&!h.valid&&h.invalidation);
     CHECK(route(h,continuing)->terminal.reason==DM_HISTORY_LOST);
     CHECK(reconcile_using(h,true,&e,unstable_scan,&evidence)==DM_OK&&h.valid);
+    // User refresh does not have to wait for an unobservable event. It
+    // deliberately invalidates uncertain old epochs, then starts fresh.
+    auto before_retry=observed(h,32,DM_OUTPUT)->info;
+    auto retry_route=published(h,observed(h,32,DM_OUTPUT),3);
+    fail=true;ingress({NoticeKind::Setup});
+    CHECK(reconcile_using(h,false,&e,unstable_scan,&evidence)==DM_HISTORY&&h.unstable);
+    fail=false;
+    CHECK(reconcile_using(h,true,&e,unstable_scan,&evidence)==DM_OK&&h.valid&&!h.unstable);
+    CHECK(route(h,retry_route)->terminal.reason==DM_HISTORY_LOST&&observed(h,32,DM_OUTPUT)->info.presence!=before_retry.presence);
+    CHECK(reserve(h,before_retry.presence,before_retry.selection[3],DM_OUTPUT,3,&rejected)==DM_STALE);
     unregister_context(race);
-    // A final cache value reached through another endpoint's notification
-    // cannot silently downgrade prior confirmed directional knowledge.
+    // Application-authorized directory-style enumeration: an endpoint
+    // query that fails is omitted, even on initial creation. Other refs,
+    // including independent established routes, remain valid.
+    auto partial_owner=std::make_shared<Core>();auto& partial=*partial_owner;partial.anchor=&not_started;
+    Candidates partial_view{};partial_view[0]=candidate(41,DM_INPUT);partial_view[1]=candidate(42,DM_OUTPUT);
+    ScanEvidence omitted{};
+    bool missing_source=true;
+    auto partial_scan=[&](Candidates& out,dm_error&) noexcept {
+        out=partial_view;
+        if(missing_source){out[0]={};omitted.omit(41,DM_INPUT,-50,"controlled endpoint property failure");}
+        return true;
+    };
+    CHECK(reconcile_using(partial,true,&e,partial_scan,&omitted)==DM_OK&&partial.valid);
+    CHECK(!observed(partial,41,DM_INPUT)&&observed(partial,42,DM_OUTPUT)&&partial.scan_warning.code==-50);
+    auto unaffected_info=observed(partial,42,DM_OUTPUT)->info;
+    auto preserved=published(partial,observed(partial,42,DM_OUTPUT),3);
+    missing_source=false;
+    CHECK(reconcile_using(partial,true,&e,partial_scan,&omitted)==DM_OK&&partial.valid&&!partial.scan_warning.domain);
+    auto previous=observed(partial,41,DM_INPUT)->info;
+    auto disappearing=published(partial,observed(partial,41,DM_INPUT),3);
+    missing_source=true;
+    CHECK(reconcile_using(partial,false,&e,partial_scan,&omitted)==DM_OK&&partial.valid);
+    CHECK(!observed(partial,41,DM_INPUT)&&route(partial,disappearing)->terminal.reason==DM_ROUTE_LOST);
+    CHECK(route(partial,disappearing)->terminal.error.code==-50&&route(partial,disappearing)->terminal.operation==DM_OP_OBSERVER);
+    CHECK(reserve(partial,previous.presence,previous.selection[3],DM_INPUT,3,&rejected)==DM_STALE);
+    CHECK(!route(partial,preserved)->terminal.reason&&observed(partial,42,DM_OUTPUT)->info.presence==unaffected_info.presence);
+    missing_source=false;
+    CHECK(reconcile_using(partial,true,&e,partial_scan,&omitted)==DM_OK);
+    CHECK(observed(partial,41,DM_INPUT)->info.presence!=previous.presence&&!route(partial,preserved)->terminal.reason);
+    // A different hard error is also an individual omission. A changed
+    // parent or silent disappearance is a local observation discontinuity.
+    auto hard_error_scan=[&](Candidates& out,dm_error&) noexcept {
+        out=partial_view;out[0]={};omitted.omit(41,DM_INPUT,-108,"controlled non-vanish property failure");return true;
+    };
+    auto again=published(partial,observed(partial,41,DM_INPUT),3);
+    CHECK(reconcile_using(partial,false,&e,hard_error_scan,&omitted)==DM_OK&&partial.valid);
+    CHECK(route(partial,again)->terminal.error.code==-108&&!route(partial,preserved)->terminal.reason);
+    CHECK(reconcile_using(partial,true,&e,partial_scan,&omitted)==DM_OK);
+    auto before_parent=observed(partial,41,DM_INPUT)->info;
+    auto parent_route=published(partial,observed(partial,41,DM_INPUT),3);
+    partial_view[0].entity=61;
+    CHECK(reconcile_using(partial,false,&e,partial_scan,&omitted)==DM_OK&&partial.valid);
+    CHECK(route(partial,parent_route)->terminal.reason==DM_ROUTE_LOST&&observed(partial,41,DM_INPUT)->info.presence!=before_parent.presence);
+    CHECK(!route(partial,preserved)->terminal.reason);
+    // A newly observed cache value with no native notice: publish the exact
+    // fact and fence the affected group's selection instead of failing all
+    // MIDI. A cache-only removal does not establish native absence.
     Registry isolated{};
     apply_metadata(isolated,supported,11,0,false,true);
     CHECK(isolated.metadata_valid);
     apply_metadata_batch(isolated,disabled,nullptr,0);
-    CHECK(!isolated.metadata_valid&&isolated.metadata_error.domain);
+    CHECK(isolated.metadata_valid&&meta_find(isolated.metadata,11,DM_INPUT)->unsupported==(1u<<3));
+    apply_metadata(isolated,disabled,11,0,true,false);
+    CHECK(isolated.metadata_valid&&meta_find(isolated.metadata,11,DM_INPUT)->blocked==MetaBlock::ManagerRemoved);
+    apply_metadata(isolated,supported,11,0,false,true);
+    CHECK(meta_find(isolated.metadata,11,DM_INPUT)->blocked==MetaBlock::None);
     std::printf("B3 controlled native policy/capture owner PASS: %u assertions; no native MIDI traffic or late-provider occurrence claimed\n",assertions);
 }

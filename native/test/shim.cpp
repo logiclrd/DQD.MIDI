@@ -24,7 +24,7 @@ template<class R> void retire(R& r,uint32_t reason,int64_t code,const char* msg,
 struct dm_context : State<data_capacity,control_capacity> {
     bool observer_failed=false;
     bool hold_open=false, fail_open=false, fail_send=false, fail_close=false;
-    bool prime_capture=false, reverse_snapshot=false, hold_send=false, send_waiting=false;
+    bool prime_capture=false, reverse_snapshot=false, hold_send=false, send_waiting=false, snapshot_warning=false;
     unsigned waiters=0;
     std::array<Physical,DM_MAX_ENDPOINTS> physical{};
     uint64_t sends=0, last_generation=0;
@@ -72,6 +72,7 @@ dm_status DM_CALL snapshot(dm_context* c,dm_snapshot* s,dm_endpoint* endpoints,u
     if(c->stopped)return DM_CLOSED;
     *s={c->revision,0,c->valid?1u:0u};
     if(!c->valid && e)*e=c->history_error;
+    if(c->valid&&c->snapshot_warning)diagnostic(e,10,"injected omitted endpoint warning");
     if(c->valid) for(unsigned i=0;i<c->observed.size();++i) {
         const auto& o=c->observed[c->reverse_snapshot?c->observed.size()-1-i:i];
         if(!o.key)continue;
@@ -214,7 +215,7 @@ extern "C" DM_EXPORT void DM_CALL dm_test_invalidate(dm_context* c,int observer)
 extern "C" DM_EXPORT void DM_CALL dm_test_flags(dm_context* c,uint32_t flags) noexcept {
     std::lock_guard lock(c->mutex);
     c->hold_open=(flags&1)!=0;c->fail_open=(flags&2)!=0;c->fail_send=(flags&4)!=0;c->fail_close=(flags&8)!=0;
-    c->prime_capture=(flags&16)!=0;c->reverse_snapshot=(flags&32)!=0;c->hold_send=(flags&64)!=0;
+    c->prime_capture=(flags&16)!=0;c->reverse_snapshot=(flags&32)!=0;c->hold_send=(flags&64)!=0;c->snapshot_warning=(flags&128)!=0;
     // Complete all pending operations when hold cleared; canceled slot reclaimed only now.
     if(!c->hold_open)for(auto& r:c->routes)if(r.pending){r.pending=false;if(r.abandoned)r={};}
     signal(*c);

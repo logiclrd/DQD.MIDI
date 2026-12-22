@@ -50,9 +50,22 @@ admission if the callback identity is not yet associated), then services a
 bounded native notification inbox on the actual main loop. While such
 reconciliation is pending, the existing nonauthoritative inventory and
 reconciliation-pending failures apply; synchronous Create, Refresh and Open
-do not block on an action waiting for the calling main thread. After genuine
-metadata history loss, recovery requires a trustworthy native mirror, then
-an explicit context Refresh.
+do not block on an action waiting for the calling main thread. Actual main
+may service the bounded native inbox inline during explicit Refresh or
+context creation; no nested event pump. On macOS 15+, calling
+`MidiContext.Refresh()` on the actual OS main thread also takes a fresh
+observation of the Apple UMP manager cache. Off-main Refresh normally uses
+the copied mirror; if the mirror is invalid, it requests one main-loop
+recovery and reports HistoryLost until it can be retried. No caller action
+or dispatcher is retained. After genuine observer history loss, a
+trustworthy fresh baseline and explicit context Refresh are required.
+Disposing the context and creating a new one (on main for metadata
+recovery if needed) is also a fresh context baseline; the process anchor
+remains resident. Neither operation can force an OS/provider to publish
+metadata it has withheld. When a whole-list scan was unstable and its
+prior history cannot be established, explicit Refresh abandons that
+uncertain history (Invalidated) and attempts a new baseline (Recovered);
+it does not have to wait for a notification which may never arrive.
 On Linux and Windows process preparation is a no-op with respect to native
 infrastructure; ordinary context creation needs no preparation. ABI/load
 preflight may still fail. Use matching native/managed versions; independent
@@ -127,8 +140,15 @@ the actual chosen descriptor, never reconstruct from labels/group. Different
 contexts never share a token. Group addressability (native encoding ability)
 and confirmed supported/unsupported masks are separate. Bits absent from
 both support masks are unknown. A known empty set has all 16 unsupported
-bits; it is not unknown. Addressable unknown group may be attempted without
-implying support; open success does not revise capability knowledge.
+bits; it is not unknown. On macOS the native endpoint list controls
+addressability and presence; the UMP manager supplies additional group
+knowledge only. Cache-only removal or changed masks fence the affected
+groups, not unrelated routes; absent or stale association is Unknown.
+Provider state changes that are neither reported nor reflected in readable
+metadata cannot be detected. The app can request Refresh on actual main,
+then select/open afresh; a successful native send/open does not prove
+physical delivery or current function-block support. Addressable
+unknown group may be attempted without implying support; open success does not revise capability knowledge.
 Group zero is default, not fallback; if unavailable, reject. Out-of-range
 group, foreign descriptor, wrong direction and invalid message are argument
 errors (invalid default message rejected on Send). A known unsupported or
@@ -160,7 +180,19 @@ take a fresh snapshot. Refresh does not drain/reset history. In particular
 remove/readd at same native key creates two ordered records even if Refresh
 sees only replacement. Enumeration reorder isn't loss. Initialization does
 not return until subscribe-before-snapshot reconciliation establishes an
-authoritative inventory (possibly empty).
+authoritative inventory (possibly empty). On macOS a hard property
+query failure for an enumerated individual ref excludes that ref from
+the observed eligible inventory, even if the endpoint disappears between
+enumeration and lookup. Other independently validated entries remain
+authoritative; the optional MidiInventory.Diagnostic reports a nonfatal
+omission in such a snapshot. Already-observed matching selections are
+retired, with the native diagnostic on affected routes; a subsequently
+usable exact ref gets a fresh selection. A changed parent or definite
+observed disappearance without a matching notice similarly retires the
+exact observation. A wholly unstable enumeration, ambiguous setup-only
+history without concrete differences, observer overflow and unassociated
+history corruption still fail closed. No attempt is made to preserve
+continuity that the provider did not actually disclose.
 
 On history loss all affected routes and observations are fenced at ingress.
 The reference ABI invalidates the entire context conservatively. Inventory

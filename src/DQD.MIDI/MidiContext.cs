@@ -196,12 +196,17 @@ public sealed unsafe class MidiContext : IDisposable
             for (int i = 0; i < snapshot.Count; i++) result.Add(Native.Convert(identity, entries[i]));
             return new(snapshot.Revision, snapshot.Valid != 0, result.MoveToImmutable())
             {
-                Diagnostic = snapshot.Valid == 0 && error.Domain != 0
-                    ? Native.Diagnostic("observer", error, "Observation history lost.") : null
+                Diagnostic = error.Domain != 0
+                    ? Native.Diagnostic("observer", error, snapshot.Valid == 0 ? "Observation history lost." : "Inventory observation warning.") : null
             };
         }
     }
 
+    /// <summary>Reconcile the native inventory and recover a lost observation baseline.
+    /// On macOS, call on the actual OS main thread for a fresh read of the UMP
+    /// manager cache as well. This cannot force the provider to update its cache.
+    /// An off-main call never waits for main; if the mirror is invalid it requests
+    /// main-loop recovery and reports HistoryLost until the caller can retry.</summary>
     public void Refresh()
     {
         lock (gate)

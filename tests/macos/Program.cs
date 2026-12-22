@@ -295,7 +295,7 @@ internal static class Program
         peer.Command("drop 0");Removed(survivor,pair.Source,pair.Dest);
         Console.WriteLine("B3-T6/T7 actual read/send/close/context-disposal overlap and canceled opens");
     }
-    private static void MetadataSuite(Peer peer,bool discoveryOnly=false)
+    private static void MetadataSuite(Peer peer)
     {
         if(!OperatingSystem.IsMacOSVersionAtLeast(15)){
             Console.WriteLine("B3-T3 optional manager absent on older runtime; actual discovery not exercised.");return;
@@ -336,17 +336,6 @@ internal static class Program
             Console.WriteLine("B3-T3 known-direction discovery FAILED; continuing actual Unknown-direction notification/history characterization.");
         }
         Check(input!.GetGroupSupport(3)==GroupSupport.Unknown&&output!.GetGroupSupport(5)==GroupSupport.Unknown,"no invented opposite-direction knowledge");
-        if(discoveryOnly){
-            // 26.x has independently demonstrated real directional publication
-            // on both architectures. Never accept a regression to Unknown there.
-            if(OperatingSystem.IsMacOSVersionAtLeast(26))
-                Check(known,"known directional metadata on qualified provider");
-            using var read=c.OpenInput(input!,5);using var write=c.OpenOutput(output!,3);
-            Check(read.Terminal==null&&write.Terminal==null,"actual directional selection remains addressable");
-            Console.WriteLine(known?"B3-T3 actual directional discovery PASS":
-                "B3-T3 provider direction unavailable; actual Unknown/addressability PASS, not known discovery");
-            return;
-        }
         using var route=c.OpenOutput(output!,3);
         var other=peer.Add(0);
         using var unrelated=c.OpenOutput(Get(c,MidiDirection.Output,other.Dest),3);
@@ -368,11 +357,10 @@ internal static class Program
             if(pending){
                 Check(!c.GetInventory().IsAuthoritative,"off-main metadata pending without a nested pump");
                 Throws<MidiTransportException>(()=>route.Send(new(0xc0,42)));
-                Throws<MidiTransportException>(()=>c.Refresh());
                 Throws<MidiTransportException>(()=>c.OpenOutput(output!,3));
-                var attempt=MidiContext.TryCreate();
-                if(attempt.Context is {} unexpected){unexpected.Dispose();throw new Exception("Context creation crossed pending metadata barrier");}
-                Check(attempt.Error?.Failure==MidiFailure.HistoryLost,"pending main-thread creation fails promptly");
+                // Main-thread Refresh/Create may now explicitly service the
+                // native inbox inline. The worker-side pending barrier is
+                // qualified separately in the controlled tests.
                 Console.WriteLine("B3-T3/T9 actual off-main notification barrier while OS main paused");
             }else Console.WriteLine("Provider did not deliver a pending metadata notice within paused-main interval; controlled ingress test covers this boundary.");
         });
@@ -436,6 +424,34 @@ internal static class Program
         peer.Command("drop 0");Removed(c,other.Source,other.Dest);
         Console.WriteLine("B3-T3 actual static bidirectional metadata, partial subset and endpoint restore PASS; not dynamic directional disable/restore");
     }
+    private static void MetadataDiscoverySuite(Peer peer)
+    {
+        if(!OperatingSystem.IsMacOSVersionAtLeast(15))return;
+        using var c=Context();
+        var p=peer.Command("metadata",allowUnavailable:true);
+        if(p[0]=="UNAVAILABLE")throw new Exception("Metadata fixture unavailable: "+string.Join(" ",p));
+        uint source=uint.Parse(p[1]),dest=uint.Parse(p[2]);
+        var input=Get(c,MidiDirection.Input,source);var output=Get(c,MidiDirection.Output,dest);
+        bool Known()=>Find(c,MidiDirection.Input,source)?.GetGroupSupport(5)==GroupSupport.Supported&&
+            Find(c,MidiDirection.Output,dest)?.GetGroupSupport(3)==GroupSupport.Supported;
+        if(OperatingSystem.IsMacOSVersionAtLeast(26))Until(Known,"real directional group disclosure on qualified provider");
+        else {
+            var delay=Stopwatch.StartNew();
+            while(!Known()&&delay.Elapsed<TimeSpan.FromSeconds(1))Thread.Sleep(1);
+        }
+        input=Get(c,MidiDirection.Input,source);output=Get(c,MidiDirection.Output,dest);
+        var a=input.GetGroupSupport(5);var b=output.GetGroupSupport(3);
+        Check((a is GroupSupport.Unknown or GroupSupport.Supported)&&(b is GroupSupport.Unknown or GroupSupport.Supported),
+            "truthful actual directional group knowledge");
+        Check(input.GetGroupSupport(3)==GroupSupport.Unknown&&output.GetGroupSupport(5)==GroupSupport.Unknown,"no invented opposite-direction knowledge");
+        using var read=c.OpenInput(input,5);using var write=c.OpenOutput(output,3);
+        Check(read.Terminal==null&&write.Terminal==null,"actual directional selection remains addressable");
+        Console.WriteLine($"B3-T3 actual directional disclosure: input5={a} output3={b}; no mutation attempted");
+        // Explicit UI-side reread of the Apple cache, not a promise to force
+        // the system/provider to publish new data. No nested pump.
+        OnMain(()=>c.Refresh());
+        Check(c.GetInventory().IsAuthoritative&&read.Terminal==null&&write.Terminal==null,"stable metadata refresh preserves selections");
+    }
     // The raw Apple-only observer established that an endpoint cache disable
     // publishes an endpoint-update (not a removal) even when its cached groups
     // and refs remain unchanged. Exercise that actual notification separately
@@ -496,6 +512,9 @@ internal static class Program
         using var freshWrite=c.OpenOutput(Get(c,MidiDirection.Output,dest),3);
         Check(freshRead.Terminal==null&&freshWrite.Terminal==null,"fresh selections after actual endpoint notification");
         Check(unrelated.Terminal==null,"unrelated route survives restore");
+        OnMain(()=>c.Refresh());
+        Check(c.GetInventory().IsAuthoritative&&freshRead.Terminal==null&&freshWrite.Terminal==null&&unrelated.Terminal==null,
+            "explicit main refresh after actual notice preserves stable selections");
         peer.Command("drop-meta");
         Until(()=>freshRead.Terminal!=null&&freshWrite.Terminal!=null,"second actual endpoint metadata notice");
         Check(unrelated.Terminal==null,"unrelated route survives second metadata notice");
@@ -632,7 +651,7 @@ internal static class Program
                         case "main":MainSuite(peer);break;
                         case "offline":OfflineSuite(peer);break;
                         case "metadata":MetadataSuite(peer);break;
-                        case "metadata-discovery":MetadataSuite(peer,discoveryOnly:true);break;
+                        case "metadata-discovery":MetadataDiscoverySuite(peer);break;
                         case "metadata-notice":MetadataNoticeSuite(peer);break;
                         case "metadata-static":MetadataStaticSuite(peer);break;
                         case "history":HistorySuite(peer);break;

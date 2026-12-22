@@ -26,7 +26,8 @@ public sealed record MidiProcessInitialization(MidiTransportException? Error)
 public sealed record MidiTerminal(TerminalReason Reason, MidiDiagnostic? Diagnostic);
 public sealed record MidiInventory(ulong Revision, bool IsAuthoritative, ImmutableArray<MidiEndpoint> Endpoints)
 {
-    /// <summary>Observation failure while inventory is nonauthoritative, even without an open route.</summary>
+    /// <summary>Observation failure when nonauthoritative; may also report a nonfatal
+    /// individual endpoint omission in an otherwise authoritative inventory.</summary>
     public MidiDiagnostic? Diagnostic { get; init; }
 }
 public sealed record MidiTopologyChange(ulong Revision, TopologyChangeKind Kind, MidiEndpoint? Endpoint, TerminalReason? Reason);
