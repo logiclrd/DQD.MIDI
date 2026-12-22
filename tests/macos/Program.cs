@@ -198,7 +198,7 @@ internal static class Program
         Console.WriteLine($"OS={RuntimeInformation.OSDescription}; process={RuntimeInformation.ProcessArchitecture}; runtime={RuntimeInformation.FrameworkDescription}; Stopwatch={Stopwatch.Frequency}");
         Check(!MidiContext.TryCreate().IsAvailable&&MidiContext.TryCreate().Error?.Failure==MidiFailure.ProcessInitializationRequired,"ordinary factory prerequisite");
         var preparation=Enumerable.Range(0,8).Select(_=>Task.Run(MidiContext.TryInitializeProcess)).ToArray();
-        Task.WaitAll(preparation,Timeout);
+        Check(Task.WaitAll(preparation,Timeout),"concurrent process preparation completed");
         foreach(var p in preparation)Check(p.Result.IsInitialized,$"prepare: {p.Result.Error?.Diagnostic}");
         Check(MidiContext.TryInitializeProcess().IsInitialized,"repeat preparation");
         using(var peer=new Peer(args[0])){MainSuite(peer);MetadataSuite(peer);}

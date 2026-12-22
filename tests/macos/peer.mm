@@ -93,9 +93,9 @@ int main(){
         std::array<Pair,4> pairs{};
 #ifdef DM_PEER_METADATA
         // ARC owns these test-only mutable objects; actions always on main.
-        MIDIUMPMutableEndpoint* meta=nil;
-        MIDIUMPMutableFunctionBlock* inputBlock=nil;
-        MIDIUMPMutableFunctionBlock* outputBlock=nil;
+        id meta=nil;
+        id inputBlock=nil;
+        id outputBlock=nil;
 #endif
         std::cout<<"READY"<<std::endl;
         for(;;){
@@ -127,8 +127,9 @@ int main(){
                         outputBlock=[[MIDIUMPMutableFunctionBlock alloc] initWithName:@"Remote output" direction:MIDIUMPFunctionBlockDirection(2)
                             firstGroup:5 totalGroupsSpanned:1 maxSysEx8Streams:0 MIDI1Info:MIDIUMPFunctionBlockMIDI1Info(0) UIHint:MIDIUMPFunctionBlockUIHint(0) isEnabled:YES];
                         NSError* error=nil;
-                        if(meta&&inputBlock&&outputBlock&&[meta registerFunctionBlocks:@[inputBlock,outputBlock] markAsStatic:NO error:&error]&&[meta setEnabled:YES error:&error]){
-                            std::cout<<"OK "<<meta.MIDISource<<" "<<meta.MIDIDestination<<std::endl;
+                        MIDIUMPMutableEndpoint* endpoint=meta;
+                        if(endpoint&&inputBlock&&outputBlock&&[endpoint registerFunctionBlocks:@[inputBlock,outputBlock] markAsStatic:NO error:&error]&&[endpoint setEnabled:YES error:&error]){
+                            std::cout<<"OK "<<endpoint.MIDISource<<" "<<endpoint.MIDIDestination<<std::endl;
                         }else std::cout<<"UNAVAILABLE "<<(error.localizedDescription.UTF8String?:"metadata fixture creation failed")<<std::endl;
                     }else std::cout<<"UNAVAILABLE metadata API unavailable"<<std::endl;
                     continue;
@@ -136,8 +137,10 @@ int main(){
                 if(op=="disable-meta"||op=="enable-meta"||op=="drop-meta"){
                     if(@available(macOS 15.0,*)){
                         NSError* error=nil;
-                        const bool ok=op=="drop-meta"?[meta setEnabled:NO error:&error]:
-                            [inputBlock setEnabled:op=="enable-meta" error:&error];
+                        MIDIUMPMutableEndpoint* endpoint=meta;
+                        MIDIUMPMutableFunctionBlock* block=inputBlock;
+                        const bool ok=op=="drop-meta"?[endpoint setEnabled:NO error:&error]:
+                            [block setEnabled:op=="enable-meta" error:&error];
                         if(ok)std::cout<<"OK"<<std::endl;
                         else std::cout<<"ERR metadata change "<<(error.localizedDescription.UTF8String?:"failed")<<std::endl;
                     }else std::cout<<"ERR metadata unavailable"<<std::endl;
@@ -172,7 +175,7 @@ int main(){
         }
 #ifdef DM_PEER_METADATA
         if(@available(macOS 15.0,*)){
-            if(meta){NSError* error=nil;(void)[meta setEnabled:NO error:&error];}
+            if(meta){NSError* error=nil;MIDIUMPMutableEndpoint* endpoint=meta;(void)[endpoint setEnabled:NO error:&error];}
         }
 #endif
         for(auto& pair:pairs){
