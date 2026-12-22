@@ -85,7 +85,13 @@ int main(int argc,char** argv){
     api.shutdown(second);api.destroy(second);
     const auto after_last=thread_count();
     const auto t0=clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID);
-    (void)CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.5,false);
+    const auto idle_until=std::chrono::steady_clock::now()+std::chrono::milliseconds(500);
+    do{
+        const auto remaining=std::chrono::duration<double>(idle_until-std::chrono::steady_clock::now()).count();
+        if(remaining<=0)break;
+        if(CFRunLoopRunInMode(kCFRunLoopDefaultMode,remaining,false)==kCFRunLoopRunFinished)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }while(std::chrono::steady_clock::now()<idle_until);
     const auto t1=clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID);
     const auto idle=thread_count();
     std::printf("Production isolated process threads prepared/last/idle=%u/%u/%u; process CPU ns in 500ms idle=%llu\n",

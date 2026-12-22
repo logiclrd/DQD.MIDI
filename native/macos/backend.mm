@@ -301,9 +301,10 @@ bool metadata_required() noexcept {
 #ifdef DM_HAS_UMP_METADATA
 // Copy only bounded plain values. Distinct masks are device relative. No
 // support complement is inferred from protocol, static blocks or addressability.
-bool copy_endpoint(MIDIUMPEndpoint* endpoint,Metadata& result,dm_error& error) {
+bool copy_endpoint(id object,Metadata& result,dm_error& error) {
     if(!pthread_main_np()){error=local_error(DM_DISPATCH_FAILED,"UMP endpoint read not on OS main thread");return false;}
     if(@available(macOS 15.0,*)){
+        MIDIUMPEndpoint* endpoint=object;
         auto* blocks=endpoint.functionBlocks;
         if(blocks.count>32){error=local_error(DM_CAPACITY,"UMP function-block capacity");return false;}
         GroupKnowledge input{},output{};

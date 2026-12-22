@@ -241,6 +241,9 @@ internal static class Program
     }
     private static void MetadataSuite(Peer peer)
     {
+        if(!OperatingSystem.IsMacOSVersionAtLeast(15)){
+            Console.WriteLine("B3-T3 optional manager absent on older runtime; actual discovery not exercised.");return;
+        }
         using var c=Context();
         var result=peer.Command("metadata",allowUnavailable:true);
         if(result[0]=="UNAVAILABLE"){
