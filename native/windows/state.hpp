@@ -47,6 +47,9 @@ struct Core : State<DataCapacity,ControlCapacity> {
     bool initial_done=false;
     std::array<bool,2> ingress{}, enumerated{}, stop_requested{}, stop_ack{};
     dm_error cleanup_error{};
+#ifdef DM_WINDOWS_TEST_ONLY
+    bool test_receive_pause=false, test_receive_reached=false;
+#endif
 };
 inline void kick(Core& c) noexcept {++c.work;signal(c);}
 inline void lose(Core& c,dm_error error,uint32_t reason=DM_HISTORY_LOST) noexcept {

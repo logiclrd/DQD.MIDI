@@ -3,6 +3,7 @@
 #include "../../native/windows/backend.cpp"
 #include <iostream>
 #include <stdexcept>
+#include <mmsystem.h>
 
 namespace {
 unsigned assertions=0;
@@ -99,8 +100,86 @@ void callback_model() {
     check(t->core.expired(),"late delegate does not pin context state");
     t.reset();
 }
+void actual_observer_recovery(Context& ctx){
+    auto& c=ctx.core();uint64_t epoch;uint64_t old_presence=0;
+    auto old_ticket=ticket(ctx.ptr->state);
+    {
+        std::lock_guard lock(c.mutex);epoch=c.epoch;
+        for(auto& o:c.observed)if(o.key){old_presence=o.info.presence;break;}
+        ctx.ptr->test_stop_direction=DM_INPUT;kick(c);
+    }
+    until(*ctx.ptr,[&]{return !c.valid;},"actual unexpected Stopped did not invalidate");
+    dm_error e{};dm_snapshot snap{};std::array<dm_endpoint,DM_MAX_ENDPOINTS> endpoints{};
+    check(snapshot(ctx.ptr,&snap,endpoints.data(),DM_MAX_ENDPOINTS,&e)==DM_OK&&!snap.valid&&!snap.count&&e.domain,"nonauthoritative inventory diagnostic without active route");
+    check(refresh(ctx.ptr,&e)==DM_OK,"explicit reobserver");
+    check(snapshot(ctx.ptr,&snap,endpoints.data(),DM_MAX_ENDPOINTS,&e)==DM_OK&&snap.valid,"authoritative reobserver");
+    {
+        std::lock_guard lock(c.mutex);
+        check(c.epoch!=epoch&&!presence(c,old_presence),"fresh epoch/presence after actual stop");
+    }
+    enumerated_callback(old_ticket,DM_INPUT,epoch); // old callback modeled
+    {
+        std::lock_guard lock(c.mutex);check(c.valid&&c.ready,"old watcher callback cannot invalidate new observation");
+    }
+    dm_change change_record{};
+    check(get_change(ctx.ptr,&change_record)==DM_OK&&change_record.kind==DM_INVALIDATED,"sticky invalidation retained during recovery");
+    check(get_change(ctx.ptr,&change_record)==DM_OK&&change_record.kind==DM_RECOVERED,"recovery revision queued");
+    std::cout<<"B2-T8: PASS actual unexpected watcher Stop, diagnostic, explicit reobserver, modeled old epoch\n";
+}
+void actual_fault(Context& ctx,const dm_endpoint& selected,TestOpenFault fault) {
+    auto& c=ctx.core();
+    {std::lock_guard lock(c.mutex);ctx.ptr->test_open_fault=fault;}
+    auto gen=begin_selected(ctx,selected);
+    until(*ctx.ptr,[&]{auto* r=route(c,gen);return r&&r->terminal.reason;},"injected native result failure not recorded");
+    dm_error e{};check(publish(ctx.ptr,gen,&e)==DM_FAILED&&e.domain,"injected candidate result rejects publish");
+    dm_terminal t{};check(terminal(ctx.ptr,gen,&t)==DM_EMPTY,"unpublished candidate exposes no terminal");
+    if(fault==TestOpenFault::Error)check(e.domain==DM_DOMAIN_HRESULT&&e.code==E_ACCESSDENIED,"injected native HRESULT");
+    else check(e.domain==DM_DOMAIN_ABI,"injected local null/mismatch diagnostic");
+    cancel(ctx.ptr,gen);reclaimed(ctx,gen);
+}
+struct WinmmSender {
+    HMIDIOUT output=nullptr;
+    explicit WinmmSender(const std::string& name){
+        unsigned count=0,index=0;
+        for(unsigned i=0;i<midiOutGetNumDevs();i++){
+            MIDIOUTCAPSA caps{};check(midiOutGetDevCapsA(i,&caps,sizeof(caps))==MMSYSERR_NOERROR,"WinMM peer caps");
+            if(name==caps.szPname){++count;index=i;}
+        }
+        check(count==1,"WinMM sender fixture unique");
+        check(midiOutOpen(&output,index,0,0,CALLBACK_NULL)==MMSYSERR_NOERROR,"WinMM sender open");
+    }
+    ~WinmmSender(){if(output)midiOutClose(output);}
+};
+void actual_receive_close(Context& ctx,const std::string& name){
+    auto& c=ctx.core();auto selected=select(ctx,name,DM_INPUT);auto gen=begin_selected(ctx,selected);
+    publish_selected(ctx,gen);
+    WinmmSender source(name);
+    {std::lock_guard lock(c.mutex);c.test_receive_pause=true;c.test_receive_reached=false;}
+    MMRESULT result=MMSYSERR_ERROR;
+    std::thread sender([&]{result=midiOutShortMsg(source.output,0x34c0);});
+    try{
+        until(*ctx.ptr,[&]{return c.test_receive_reached;},"actual MIDI callback did not reach barrier");
+        dm_terminal t{};close_route(ctx.ptr,gen,&t);check(t.reason==DM_CLOSE,"logical close while real callback paused");
+        dm_message b{};check(read(ctx.ptr,gen,&b)==DM_TERMINAL,"read fenced before revocation");
+        release(ctx.ptr,gen);
+    }catch(...){
+        {std::lock_guard lock(c.mutex);c.test_receive_pause=false;c.cv.notify_all();}
+        sender.join();throw;
+    }
+    {std::lock_guard lock(c.mutex);c.test_receive_pause=false;c.cv.notify_all();}
+    sender.join();check(result==MMSYSERR_NOERROR,"WinMM peer accepted callback stimulus");
+    reclaimed(ctx,gen);
+    auto fresh=begin_selected(ctx,selected);publish_selected(ctx,fresh);
+    dm_message b{};check(read(ctx.ptr,fresh,&b)==DM_EMPTY,"old callback not delivered to fresh generation");
+    release(ctx.ptr,fresh);reclaimed(ctx,fresh);
+    std::cout<<"B2-T7: PASS actual virtual receive callback paused across logical close, generation reclaimed\n";
+}
 void actual_pending(Context& ctx,const std::string& name) {
     auto& c=ctx.core();auto selected=select(ctx,name,DM_INPUT);
+    actual_fault(ctx,selected,TestOpenFault::NullResult);
+    actual_fault(ctx,selected,TestOpenFault::Mismatch);
+    actual_fault(ctx,selected,TestOpenFault::Error);
+    std::cout<<"B2-T6: PASS injected null/mismatch/HRESULT at real native result validation\n";
     arm(*ctx.ptr,TestPhase::BeforeIssue);
     auto gen=begin_selected(ctx,selected);wait_barrier(*ctx.ptr);
     cancel(ctx.ptr,gen);resume(*ctx.ptr);reclaimed(ctx,gen);
@@ -167,8 +246,20 @@ int main(int argc,char** argv) {
         check(e.domain==DM_DOMAIN_HRESULT&&e.code==E_ACCESSDENIED,"injected startup HRESULT preserved");
         {
             Context ctx;
+            actual_observer_recovery(ctx);
             std::cout<<"B2-T1: PASS injected partial start and fresh actual watcher create\n";
-            if(argc==2)actual_pending(ctx,argv[1]);
+            if(argc==2){
+                actual_receive_close(ctx,argv[1]);
+                actual_pending(ctx,argv[1]);
+                // A separate context has the real fixture name, not the injected replacement label.
+                Context pending;
+                arm(*pending.ptr,TestPhase::AfterIssue);
+                auto g=begin_selected(pending,select(pending,argv[1],DM_INPUT));
+                wait_barrier(*pending.ptr);
+                dm_error e{};check(publish(pending.ptr,g,&e)==DM_PENDING,"not publishable while native issue paused");
+                pending.verify_shutdown(); // stop releases test barrier and cancels/reclaims
+                std::cout<<"B2-T6: PASS shutdown after actual async issue before publication (OS may already have completed)\n";
+            }
             else std::cout<<"B2-T6: UNEXERCISED (no explicitly selected virtual fixture)\n";
             ctx.verify_shutdown();
         }

@@ -26,8 +26,9 @@ using namespace winrt::Windows::Storage::Streams;
 namespace {
 using Clock=std::chrono::steady_clock;
 #ifdef DM_WINDOWS_TEST_ONLY
-enum class TestPhase { None, BeforeIssue, BeforeReady, BeforeSend };
+enum class TestPhase { None, BeforeIssue, AfterIssue, BeforeReady, BeforeSend };
 std::atomic<bool> test_partial_start{false};
+enum class TestOpenFault { None, NullResult, Mismatch, Error };
 struct TestControl {
     TestPhase phase=TestPhase::None;
     bool reached=false, released=false;
@@ -207,8 +208,14 @@ void route_error(const std::shared_ptr<Core>& c,uint64_t gen,dm_error e,uint32_t
 void receive_callback(const TicketPtr& t,uint64_t gen,MidiMessageReceivedEventArgs const& arg) noexcept {
     int64_t ticks=timestamp(); // first action at entry, not IMidiMessage.Timestamp
     if(auto c=t->core.lock()){
-        std::lock_guard lock(c->mutex);auto* r=route(*c,gen);
+        std::unique_lock lock(c->mutex);auto* r=route(*c,gen);
         if(!r||!r->published||r->terminal.reason||c->stopped)return;
+#ifdef DM_WINDOWS_TEST_ONLY
+        if(c->test_receive_pause){
+            c->test_receive_reached=true;c->cv.notify_all();
+            c->cv.wait(lock,[&]{return !c->test_receive_pause||c->stopped;});
+        }
+#endif
     } else return;
     uint8_t bytes[3]{};uint32_t size=0;dm_error error{};
     try {
@@ -288,6 +295,8 @@ struct dm_context {
     Request* refresh_request=nullptr;
 #ifdef DM_WINDOWS_TEST_ONLY
     TestControl test;
+    TestOpenFault test_open_fault=TestOpenFault::None;
+    int test_stop_direction=-1;
     HRESULT test_init_result=E_FAIL, test_apartment_result=E_FAIL;
     APTTYPE test_apartment=APTTYPE_CURRENT;
     APTTYPEQUALIFIER test_qualifier=APTTYPEQUALIFIER_NONE;
@@ -426,6 +435,7 @@ void issue_open(dm_context& ctx,size_t i) noexcept {
             if(!n.out_op)throw local_error(DM_FAILED,"Output FromIdAsync returned null operation");
             install_completion(ctx.state,n,n.out_op);
         }
+        test_barrier(ctx,TestPhase::AfterIssue);
     } catch(...){
         if(gen)route_error(ctx.state,gen,caught("FromIdAsync issue/register completion"),DM_OP_BACKEND);
     }
@@ -477,8 +487,17 @@ void finish_open(dm_context& ctx,NativeRoute& n) noexcept {
     auto& c=*ctx.state;
     try {
         if(alive(c,n.gen)){
+#ifdef DM_WINDOWS_TEST_ONLY
+            TestOpenFault fault;
+            {std::lock_guard lock(c.mutex);fault=ctx.test_open_fault;ctx.test_open_fault=TestOpenFault::None;}
+            if(fault==TestOpenFault::NullResult)close_port(ctx,n);
+            if(fault==TestOpenFault::Error)throw hresult_error(E_ACCESSDENIED);
+const bool result_mismatch=fault==TestOpenFault::Mismatch;
+#else
+constexpr bool result_mismatch=false;
+#endif
             if(n.input){
-                if(n.input.DeviceId()!=n.id)route_error(ctx.state,n.gen,local_error(DM_FAILED,"Input DeviceId mismatch"),DM_OP_BACKEND);
+                if(result_mismatch||n.input.DeviceId()!=n.id)route_error(ctx.state,n.gen,local_error(DM_FAILED,"Input DeviceId mismatch"),DM_OP_BACKEND);
                 else {
                     // The callback carries generation, not the NativeRoute address.
                     n.token=n.input.MessageReceived([t=ticket(ctx.state),gen=n.gen](auto const&,MidiMessageReceivedEventArgs const& a) noexcept {
@@ -486,7 +505,7 @@ void finish_open(dm_context& ctx,NativeRoute& n) noexcept {
                     });n.registered=true;
                 }
             } else if(n.output){
-                if(n.output.DeviceId()!=n.id)route_error(ctx.state,n.gen,local_error(DM_FAILED,"Output DeviceId mismatch"),DM_OP_BACKEND);
+                if(result_mismatch||n.output.DeviceId()!=n.id)route_error(ctx.state,n.gen,local_error(DM_FAILED,"Output DeviceId mismatch"),DM_OP_BACKEND);
             } else route_error(ctx.state,n.gen,local_error(DM_FAILED,"No native port result"),DM_OP_BACKEND);
         }
     } catch(...){route_error(ctx.state,n.gen,caught("verify/register opened native MIDI port"),DM_OP_BACKEND);}
@@ -573,6 +592,14 @@ void owner(dm_context& ctx) noexcept {
         uint64_t version;bool stop;Request* refresh;
         {std::lock_guard lock(c.mutex);version=c.work;stop=c.stopped;refresh=ctx.refresh_request;}
         if(refresh)refresh_owner(ctx,*refresh);
+#ifdef DM_WINDOWS_TEST_ONLY
+        int direction;
+        {std::lock_guard lock(c.mutex);direction=ctx.test_stop_direction;ctx.test_stop_direction=-1;}
+        if(direction>=0){
+            try{ctx.watchers[size_t(direction)].object.Stop();}
+            catch(...){std::lock_guard lock(c.mutex);lose(c,caught("injected watcher Stop call"));}
+        }
+#endif
         // Observe cancellations and release resources independently of public pulls.
         bool pending=false;
         for(size_t i=0;i<ctx.native.size();++i){

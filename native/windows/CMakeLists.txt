@@ -25,6 +25,6 @@ add_executable(windows_native_fault_tests ../../tests/windows/native_fault_tests
 target_include_directories(windows_native_fault_tests PRIVATE ../include)
 target_compile_definitions(windows_native_fault_tests PRIVATE DM_BUILD=1 NOMINMAX)
 target_compile_options(windows_native_fault_tests PRIVATE /W4 /EHsc /permissive-)
-target_link_libraries(windows_native_fault_tests PRIVATE windowsapp runtimeobject ole32)
+target_link_libraries(windows_native_fault_tests PRIVATE windowsapp runtimeobject ole32 winmm)
 add_test(NAME windows_native_faults COMMAND windows_native_fault_tests)
 set_tests_properties(windows_native_faults PROPERTIES TIMEOUT 120)

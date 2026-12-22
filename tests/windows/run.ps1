@@ -22,7 +22,7 @@ try {
     Run dotnet @('--info')
     Run cmake @('-S',"$root/native/windows",'-B',"$build/native",'-A',$Architecture)
     Run cmake @('--build',"$build/native",'--config','Release','--parallel')
-    Run ctest @('--test-dir',"$build/native",'-C','Release','--output-on-failure')
+    Run ctest @('--test-dir',"$build/native",'-C','Release','--output-on-failure','--verbose')
     $native = "$build/native/Release"
     $dll = "$native/DQD.MIDI.Native.dll"
     # PE header machine test, independent of compiler or host report.

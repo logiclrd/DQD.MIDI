@@ -1,7 +1,9 @@
 # Windows classic WinRT MIDI transport (B2 production implementation)
 
-**Qualification status:** initial implementation awaiting native x64 and arm64
-Windows CI, then real desktop virtual MIDI exchange. Portable policy tests
+**Qualification status:** initial native Windows x64 build and unpackaged
+activation passed on Server 2025 (26100, .NET 10.0.16, SDK 26100, MSVC
+19.52). Subsequent qualification additions and real desktop virtual MIDI
+exchange remain to be run on the revised commit. Portable policy tests
 passed on the Linux x64 implementation executor (1,268 assertions), as did
 the common native ABI regression (14,270 assertions); this is
 not compilation of WinRT code or evidence of Windows activation or I/O.
@@ -151,8 +153,9 @@ dotnet WindowsConsumer.dll DQD-B2-A DQD-B2-B --interactive
 
 Both commands must finish successfully. Save combined output and identify the
 loopMIDI/provider version. The native fault executable is a separate test-only
-build, exercises actual FromIdAsync/port result guards using injected retirement
-and cancellation barriers, and never replaces the production DLL. The ordinary
+build, exercises actual FromIdAsync/port result guards using injected retirement,
+null/mismatch/HRESULT and cancellation barriers, actual unexpected watcher Stop
+and explicit reobserver, and an actual paused virtual receive callback, and never replaces the production DLL. The ordinary
 consumer exercises real native activation before traffic, validates all seven
 message families independently with WinMM, time brackets, explicit route
 selection, held topology drain, 100 receive/open/close cycles, and real capture
