@@ -542,3 +542,28 @@ independent peer publishes its endpoints, awaits detailed exact Add
 notices and authoritative selections, and prints bounded test-only
 native ingress history and operation/terminal details on failure. No
 automatic retry or suppression of real terminal events.
+
+First actual fourth-continuation Intel [job 157882603108](https://github.com/logiclrd/DQD.MIDI/actions/runs/51125649047/job/157882603108):
+warnings-as-errors build, controlled native policy **471 assertions**, raw
+provider observation, and actual resource-count **1657 assertions** passed
+(200 opens, all resource counts zero, peak ticket=1, idle=0). Main 378,
+offline 23, removal history 46, ownership 155, collectible 9 and four
+dispatch failures 6 each passed. Raw Apple-only preexisting and freshly
+initialized caches both showed direction=0 for dynamic blocks 1 and 2
+(actual local direction 1 and 2), and for the one static block (local
+direction=3). The exact raw getters still returned first group, span,
+enabled, and UI hints; DQD.MIDI was not loaded in either raw process.
+Static actual support also remained Unknown. On the dynamic test, local
+disable returned success and local enabled=0, but actual managed
+retirement/updated cache did not occur within the bounded observation.
+Termination of the unknown route was not claimed, and the test did
+not pass. Extend the raw observer with actual-main cache snapshots and
+aggregate notification delivery counters across reconfigure, disable,
+enable, static endpoint drop/restore; separately reinitialize a cold raw
+cache after disable/restore to distinguish a cache update without local
+notification from a change never published by the producer. The raw
+observer still does not access Objective-C manager objects from the
+notification posting thread or claim successful group qualification from
+an incomplete observation. New macOS 26 jobs are queued, not inferred
+success or failure. No production behavior changes in this particular
+diagnostic refinement.

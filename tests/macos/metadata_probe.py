@@ -1,4 +1,7 @@
-"""Characterize the raw Apple manager, without loading DQD.MIDI."""
+"""Characterize the raw Apple manager, without loading DQD.MIDI.
+
+A successful execution is a raw observation, not group qualification.
+"""
 import select
 import subprocess
 import sys
@@ -7,15 +10,21 @@ def reply(process):
     ready, _, _ = select.select([process.stdout], [], [], 15)
     if not ready:
         raise TimeoutError("Raw cache fixture reply")
-    return process.stdout.readline().strip()
+    value = process.stdout.readline().strip()
+    if not value:
+        raise RuntimeError(f"Raw cache fixture exited: {process.poll()}")
+    return value
 
-def stop(process, command=None):
+def send(process, command):
+    process.stdin.write(command + "\n")
+    process.stdin.flush()
+
+def stop(process):
     if process.poll() is None:
-        if command:
-            process.stdin.write(command + "\n")
-            process.stdin.flush()
-        elif process.stdin and not process.stdin.closed:
-            process.stdin.close()
+        try:
+            send(process, "quit")
+        except BrokenPipeError:
+            pass
         try:
             process.wait(timeout=10)
         except subprocess.TimeoutExpired:
@@ -27,17 +36,31 @@ def observer():
                             stdout=subprocess.PIPE, text=True, bufsize=1)
 
 def observe(process, refs, label):
-    process.stdin.write(" ".join(refs) + "\n")
-    process.stdin.flush()
-    output, _ = process.communicate(timeout=15)
-    print(label, output, f"exit={process.returncode}", flush=True)
-    if process.returncode not in (0, 77):
-        raise RuntimeError("Raw observer failed")
+    send(process, " ".join(refs))
+    print(label + ": " + reply(process), flush=True)
+
+def fresh(refs, label):
+    process = observer()
+    try:
+        ready = reply(process)
+        assert ready.startswith("READY "), ready
+        print(label, "fresh manager:", ready, flush=True)
+        observe(process, refs, label + " fresh cache")
+    finally:
+        stop(process)
+        assert process.returncode == 0
+
+def command(peer, op):
+    send(peer, op)
+    result = reply(peer).split()
+    print("peer", op, " ".join(result), flush=True)
+    return result
 
 for mode in ("metadata", "metadata-static"):
     peer = subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, text=True, bufsize=1)
     warm = observer()
+    cold = None
     try:
         assert reply(peer) == "READY"
         ready = reply(warm)
@@ -46,23 +69,38 @@ for mode in ("metadata", "metadata-static"):
             assert warm.wait(timeout=10) == 77
             continue
         print(mode, "preexisting manager:", ready, flush=True)
-        peer.stdin.write(mode + "\n")
-        peer.stdin.flush()
-        fields = reply(peer).split()
+        fields = command(peer, mode)
         if fields[0] == "UNAVAILABLE":
-            print(mode, "peer unavailable:", fields, flush=True)
             continue
         assert len(fields) == 3 and fields[0] == "OK", fields
-        observe(warm, fields[1:], mode + " preexisting cache")
+        refs = fields[1:]
+        observe(warm, refs, mode + " initial preexisting cache")
         cold = observer()
-        try:
-            ready = reply(cold)
-            assert ready.startswith("READY "), ready
-            print(mode, "fresh manager:", ready, flush=True)
-            observe(cold, fields[1:], mode + " fresh cache")
-        finally:
-            stop(cold)
+        ready = reply(cold)
+        assert ready.startswith("READY "), ready
+        print(mode, "fresh manager after registration:", ready, flush=True)
+        observe(cold, refs, mode + " initial fresh cache")
+        # In both already-live caches inspect actual values and aggregate
+        # delivery counts after each genuine provider mutation. Fresh cache
+        # after disable distinguishes an update confined to local client
+        # properties from a cache that changed but delivered no notification.
+        actions = ("configure-meta-away", "configure-meta", "disable-meta", "enable-meta") if mode == "metadata" else ("drop-meta", "restore-meta-endpoint")
+        for op in actions:
+            result = command(peer, op)
+            if result[0] != "OK":
+                print(mode, "provider mutation unavailable", op, flush=True)
+                break
+            if op == "restore-meta-endpoint":
+                assert len(result) == 3, result
+                refs = result[1:]
+            observe(warm, refs, mode + " " + op + " preexisting cache")
+            observe(cold, refs, mode + " " + op + " second live cache")
+            if op in ("disable-meta", "enable-meta", "drop-meta", "restore-meta-endpoint"):
+                fresh(refs, mode + " " + op)
     finally:
+        if cold:
+            stop(cold)
         stop(warm)
-        stop(peer, "quit")
+        stop(peer)
         assert peer.returncode == 0
+print("RAW_CACHE_OBSERVATION_COMPLETE (not a directional qualification)", flush=True)
