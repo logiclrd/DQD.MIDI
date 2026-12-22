@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
 using DQD.MIDI;
 
 internal static class Program
@@ -75,7 +76,10 @@ internal static class Program
             finally{if(initialized)CoUninitialize();}
         });
         worker.IsBackground=true;
-        if(sta)worker.SetApartmentState(ApartmentState.STA);
+        if(sta){
+            if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException("Windows qualification consumer");
+            worker.SetApartmentState(ApartmentState.STA);
+        }
         worker.Start();
         Check(worker.Join(TimeSpan.FromSeconds(100)),"headless apartment test finished");
         if(error!=null)throw new Exception("Apartment smoke",error);
@@ -90,15 +94,60 @@ internal static class Program
         Check(GetModuleHandle("DQD.MIDI.Native.dll")!=0,"pinned image remains loaded after contexts dispose");
         Report("B2-T1","actual unpackaged neutral native activation, both watchers, two caller conditions, recreate");
     }
-    private static MidiEndpoint? Find(MidiContext c,string name,MidiDirection dir) {
+    // Fixture selection deliberately does not derive an input/output association
+    // from WinRT display names, interface ID spelling or enumeration ordinals.
+    // Observe one operator-created virtual port at a time against a stable
+    // baseline, then use its exact directional ID in other contexts.
+    private sealed record Pair(string Name,MidiEndpoint Input,MidiEndpoint Output);
+    private static string NativeId(MidiEndpoint endpoint) {
+        string prefix=endpoint.Direction==MidiDirection.Input?"WinRT input #":"WinRT output #";
+        int separator=endpoint.Detail.IndexOf(": ",StringComparison.Ordinal);
+        Check(endpoint.Detail.StartsWith(prefix,StringComparison.Ordinal)&&separator>=prefix.Length&&
+            separator+2<endpoint.Detail.Length&&Encoding.UTF8.GetByteCount(endpoint.Detail)<509,
+            "complete untruncated WinRT ID in test detail");
+        return endpoint.Detail[(separator+2)..];
+    }
+    private static MidiEndpoint[] Endpoints(MidiContext c) {
         var inventory=c.GetInventory();
         if(!inventory.IsAuthoritative)throw new Exception($"Non-authoritative fixture inventory: {inventory.Diagnostic}");
-        var matches=inventory.Endpoints.Where(e=>e.Direction==dir&&e.Name==name).ToArray();
-        Check(matches.Length<=1,$"unambiguous fixture {dir}/{name}");
-        return matches.SingleOrDefault();
+        return inventory.Endpoints.ToArray();
     }
-    private static MidiEndpoint Endpoint(MidiContext c,string name,MidiDirection dir) {
-        MidiEndpoint? e=null;Until(()=>(e=Find(c,name,dir))!=null,$"watcher endpoint {dir}/{name}");return e!;
+    private static MidiEndpoint Endpoint(MidiContext c,string id,MidiDirection dir) {
+        MidiEndpoint? e=null;
+        Until(()=>{
+            var matches=Endpoints(c).Where(x=>x.Direction==dir&&
+                x.Detail.EndsWith(": "+id,StringComparison.Ordinal)).ToArray();
+            Check(matches.Length<=1,"unambiguous exact WinRT fixture ID");
+            e=matches.SingleOrDefault();
+            if(e!=null)Check(NativeId(e)==id,"exact complete ID");
+            return e!=null;
+        },$"watcher endpoint {dir}/{id}");
+        return e!;
+    }
+    private static Pair AddFixture(MidiContext c,string name) {
+        Check(Peer.Count(name,true)==0&&Peer.Count(name,false)==0,
+            $"WinMM fixture '{name}' must be absent before creation");
+        var baseline=Endpoints(c);
+        Console.WriteLine($"Create ONLY the loopMIDI virtual port '{name}', leave all other devices unchanged, then press Enter.");
+        Check(Console.ReadLine()!=null,"operator confirmation");
+        MidiEndpoint? input=null,output=null;
+        Until(()=>{
+            var current=Endpoints(c);
+            Check(baseline.All(old=>current.Any(e=>old.SamePresenceAs(e))),"every baseline presence remains");
+            var added=current.Where(e=>!baseline.Any(old=>old.SamePresenceAs(e))).ToArray();
+            var inputs=added.Where(e=>e.Direction==MidiDirection.Input).ToArray();
+            var outputs=added.Where(e=>e.Direction==MidiDirection.Output).ToArray();
+            Check(inputs.Length<=1&&outputs.Length<=1,"one newly created virtual route per direction; no ambiguous delta");
+            input=inputs.SingleOrDefault();output=outputs.SingleOrDefault();
+            if(input!=null)Check(Peer.IsFixtureName(input.Name,name),$"new input label '{input.Name}' corroborates fixture '{name}'");
+            int receivers=Peer.Count(name,true),senders=Peer.Count(name,false);
+            Check(receivers<=1&&senders<=1,"unique independent WinMM fixture names");
+            return input!=null&&output!=null&&receivers==1&&senders==1;
+        },$"isolated watcher add and independent WinMM peer for '{name}'");
+        var selectedInput=input??throw new InvalidOperationException("Missing input");
+        var selectedOutput=output??throw new InvalidOperationException("Missing output");
+        Console.WriteLine($"Selected {name}: input '{selectedInput.Name}' ID={NativeId(selectedInput)}; output '{selectedOutput.Name}' ID={NativeId(selectedOutput)}");
+        return new(name,selectedInput,selectedOutput);
     }
     private static void Drain(MidiContext c){while(c.TryReadChange()!=null){}}
     private static MidiReception Read(MidiConnection c) {
@@ -139,15 +188,20 @@ internal static class Program
     }
     private static void VirtualSuite(string a,string b,bool interactive) {
         Check(a!=b,"distinct fixture name");
-        Console.WriteLine($"Virtual fixture A={a}; B={b}; explicitly selected virtual routes only.");
-        using var c=Create();using var independent=Create();
-        var ia=Endpoint(c,a,MidiDirection.Input);var ib=Endpoint(c,b,MidiDirection.Input);
-        var oa=Endpoint(c,a,MidiDirection.Output);var ob=Endpoint(c,b,MidiDirection.Output);
+        string map=Path.Combine(AppContext.BaseDirectory,"b2-fixture-a.ids");
+        Console.WriteLine($"Virtual fixture A={a}; B={b}; start with BOTH absent. Only isolated newly created virtual routes will receive output.");
+        using var c=Create();
+        Check(Peer.Count(a,true)==0&&Peer.Count(a,false)==0&&Peer.Count(b,true)==0&&Peer.Count(b,false)==0,
+            "remove both named loopMIDI fixture ports before running the suite");
+        var pairA=AddFixture(c,a);var pairB=AddFixture(c,b);
+        var ia=pairA.Input;var ib=pairB.Input;var oa=pairA.Output;var ob=pairB.Output;
+        string inputAId=NativeId(ia);
+        using var independent=Create();
         Check(!ia.SamePresenceAs(oa)&&!ia.SamePresenceAs(ib),"direction and route independent");
-        c.Refresh();Check(ia.SamePresenceAs(Endpoint(c,a,MidiDirection.Input)),"refresh preserves selection");
+        c.Refresh();Check(ia.SamePresenceAs(Endpoint(c,inputAId,MidiDirection.Input)),"refresh preserves selection");
         Throws<ArgumentException>(()=>c.OpenOutput(ia));Throws<MidiTransportException>(()=>c.OpenInput(ia,1));
         Throws<ArgumentException>(()=>independent.OpenInput(ia));
-        Report("B2-T2","actual virtual inventory, exact unique names, direction, group and refresh");
+        Report("B2-T2","actual isolated virtual-port adds, exact IDs, direction, group and refresh");
         var sequence=Messages();
         using(var srcA=new Peer(a,false))
         using(var srcB=new Peer(b,false))
@@ -163,7 +217,7 @@ internal static class Program
             }
             Compare(Read(unaffected),[0xcf,127],1,before,Stopwatch.GetTimestamp());
             Check(input.TryRead()==null,"no extra input");
-            using var second=independent.OpenInput(Endpoint(independent,a,MidiDirection.Input));
+            using var second=independent.OpenInput(Endpoint(independent,inputAId,MidiDirection.Input));
             before=Stopwatch.GetTimestamp();srcA.Send(0x90,50,64);
             Compare(Read(second),[0x90,50,64],1,before,Stopwatch.GetTimestamp());
             Compare(Read(input),[0x90,50,64],(ulong)sequence.Length+1,before,Stopwatch.GetTimestamp());
@@ -176,7 +230,7 @@ internal static class Program
             int handlesBefore=proc.HandleCount,threadsBefore=proc.Threads.Count;
             var cycles=Stopwatch.StartNew();
             for(int i=0;i<100;i++){
-                using var cycle=independent.OpenInput(Endpoint(independent,a,MidiDirection.Input));
+                using var cycle=independent.OpenInput(Endpoint(independent,inputAId,MidiDirection.Input));
                 before=Stopwatch.GetTimestamp();srcA.Send(0xc0,(byte)i);
                 Compare(Read(cycle),[0xc0,(byte)i],1,before,Stopwatch.GetTimestamp());
                 Compare(Read(input),[0xc0,(byte)i],(ulong)(sequence.Length+3+i),before,Stopwatch.GetTimestamp());
@@ -209,7 +263,7 @@ internal static class Program
             Throws<MidiTransportException>(()=>output.Send(new MidiMessage(0xc0,0)));
             Report("B2-T4","real WinRT output -> independent WinMM receivers, exact packed bytes and direction");
         }
-        if(interactive)Topology(c,a,b);
+        if(interactive)pairA=Topology(c,pairA,pairB);
         else Console.WriteLine("B2-T5: UNEXERCISED (run interactive fixture removal/recreation)");
         Console.WriteLine("B2-T6: actual controlled native async barriers not exercised by this consumer");
         using var idle=Create();
@@ -221,10 +275,14 @@ internal static class Program
         }));
         Check(started.Wait(Timeout),"activity waiter started");
         cancel.Cancel();Check(waiting.Wait(Timeout),"activity cancellation completes");
+        // Publish exact *current* IDs only on a successful full consumer run.
+        File.WriteAllLines(map,new[]{NativeId(pairA.Input),NativeId(pairA.Output)},new UTF8Encoding(false));
+        Console.WriteLine($"Current exact fixture A IDs saved to {map} for native fault tests.");
     }
-    private static void Topology(MidiContext c,string a,string b) {
-        var oldIn=Endpoint(c,a,MidiDirection.Input);var oldOut=Endpoint(c,a,MidiDirection.Output);
-        var other=Endpoint(c,b,MidiDirection.Input);
+    private static Pair Topology(MidiContext c,Pair pairA,Pair pairB) {
+        string a=pairA.Name,b=pairB.Name;
+        var oldIn=pairA.Input;var oldOut=pairA.Output;
+        var other=pairB.Input;
         using var input=c.OpenInput(oldIn);using var output=c.OpenOutput(oldOut);
         using var unaffected=c.OpenInput(other);using var senderB=new Peer(b,false);
         using(var senderA=new Peer(a,false))senderA.Send(0xc0,55);
@@ -238,11 +296,11 @@ internal static class Program
         Throws<MidiTransportException>(()=>output.Send(new MidiMessage(0xc0,0)));
         long before=Stopwatch.GetTimestamp();senderB.Send(0xc0,33);
         Compare(Read(unaffected),[0xc0,33],1,before,Stopwatch.GetTimestamp());
-        Console.WriteLine($"Recreate ONLY '{a}' with the exact same name, then press Enter.");
-        Check(Console.ReadLine()!=null,"operator confirmation");
-        var nextIn=Endpoint(c,a,MidiDirection.Input);var nextOut=Endpoint(c,a,MidiDirection.Output);
+        Until(()=>Peer.Count(a,true)==0&&Peer.Count(a,false)==0,"independent peer observes removed fixture");
+        var replacement=AddFixture(c,a);
+        var nextIn=replacement.Input;var nextOut=replacement.Output;
         Check(!oldIn.SamePresenceAs(nextIn)&&!oldOut.SamePresenceAs(nextOut),"fresh observed presence");
-        Check(other.SamePresenceAs(Endpoint(c,b,MidiDirection.Input)),"unaffected presence");
+        Check(other.SamePresenceAs(Endpoint(c,NativeId(other),MidiDirection.Input)),"unaffected presence");
         Console.WriteLine($"old detail={oldIn.Detail}; recreated detail={nextIn.Detail}");
         Throws<MidiTransportException>(()=>c.OpenOutput(oldOut));
         using var sink=new Peer(a,true);
@@ -254,6 +312,7 @@ internal static class Program
         Check(changes.Any(ch=>ch.Kind==TopologyChangeKind.Removed&&oldIn.SamePresenceAs(ch.Endpoint)),"queued removal retained");
         Check(changes.Any(ch=>ch.Kind==TopologyChangeKind.Upsert&&nextIn.SamePresenceAs(ch.Endpoint)),"queued replacement retained");
         Report("B2-T5","actual virtual removal/recreation, held topology drain, stale output rejected and unaffected route");
+        return replacement;
     }
     private static int Main(string[] args) {
         try {
@@ -261,6 +320,7 @@ internal static class Program
             Console.WriteLine($"OS={Environment.OSVersion}; runtime={RuntimeInformation.FrameworkDescription}; process={RuntimeInformation.ProcessArchitecture}; OS architecture={RuntimeInformation.OSArchitecture}; Stopwatch.Frequency={Stopwatch.Frequency}; package status={package}");
             Check(package==15700,"unpackaged consumer");
             Check(RuntimeInformation.ProcessArchitecture==RuntimeInformation.OSArchitecture,"native process architecture");
+            if(args.Length>=2)File.Delete(Path.Combine(AppContext.BaseDirectory,"b2-fixture-a.ids"));
             Smoke();
             if(args.Length>=2)VirtualSuite(args[0],args[1],args.Contains("--interactive"));
             else Console.WriteLine("B2-T2–T8 actual I/O UNEXERCISED: no explicitly selected virtual fixture.");

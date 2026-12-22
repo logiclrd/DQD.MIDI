@@ -2,12 +2,14 @@ name: Common transport contract (test shim only)
 on:
   push:
     paths:
+      - 'Directory.Build.props'
       - 'src/**'
       - 'native/**'
       - 'tests/**'
       - '.github/workflows/common-core.yml'
   pull_request:
     paths:
+      - 'Directory.Build.props'
       - 'src/**'
       - 'native/**'
       - 'tests/**'

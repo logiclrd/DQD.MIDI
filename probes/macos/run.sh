@@ -25,7 +25,7 @@ fi
     fi
 } | tee bin/host.log
 xcrun --sdk macosx clang++ -std=c++17 -Wall -Wextra -Werror -O2 selftest.cpp -o bin/selftest
-xcrun --sdk macosx clang++ -std=c++17 -Wall -Wextra -O2 -fblocks \
+xcrun --sdk macosx clang++ -std=c++17 -Wall -Wextra -Werror -O2 -fblocks \
     -mmacosx-version-min=11.0 probe.mm -framework CoreMIDI -framework CoreFoundation -o bin/probe
 file bin/probe | tee -a bin/host.log
 bin/selftest | tee bin/selftest.log

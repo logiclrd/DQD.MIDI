@@ -2,7 +2,7 @@ using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 
 // Independent WinMM byte oracle, only in the desktop qualification app.
-// Exact unique fixture name required in each direction; no production fallback.
+// Unique fixture name (optionally with numeric loopMIDI suffix) in each direction; no production fallback.
 internal sealed class Peer : IDisposable
 {
     [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
@@ -44,16 +44,29 @@ internal sealed class Peer : IDisposable
     private static void Ok(uint result,string operation) {
         if(result!=0)throw new InvalidOperationException($"{operation}: MMRESULT={result}");
     }
-    private static uint Unique(string name,bool read) {
+    internal static bool IsFixtureName(string label,string name) {
+        if(label==name)return true;
+        if(!label.StartsWith(name+" [",StringComparison.Ordinal)||!label.EndsWith(']'))return false;
+        var digits=label.AsSpan(name.Length+2,label.Length-name.Length-3);
+        if(digits.IsEmpty)return false;
+        foreach(char digit in digits)if(!char.IsAsciiDigit(digit))return false;
+        return true;
+    }
+    private static List<uint> Matches(string name,bool read) {
         var matches=new List<uint>();
         uint n=read?midiInGetNumDevs():midiOutGetNumDevs();
         for(uint i=0;i<n;i++) {
             string found;
             if(read){Ok(midiInGetDevCapsW(i,out var c,(uint)Marshal.SizeOf<InCaps>()),"midiInGetDevCaps");found=c.Name;}
             else {Ok(midiOutGetDevCapsW(i,out var c,(uint)Marshal.SizeOf<OutCaps>()),"midiOutGetDevCaps");found=c.Name;}
-            if(string.Equals(name,found,StringComparison.Ordinal))matches.Add(i);
+            if(IsFixtureName(found,name))matches.Add(i);
         }
-        if(matches.Count!=1)throw new InvalidOperationException($"WinMM {(read?"input":"output")} fixture '{name}': {matches.Count} exact candidates");
+        return matches;
+    }
+    internal static int Count(string name,bool read)=>Matches(name,read).Count;
+    private static uint Unique(string name,bool read) {
+        var matches=Matches(name,read);
+        if(matches.Count!=1)throw new InvalidOperationException($"WinMM {(read?"input":"output")} fixture '{name}': {matches.Count} unique-name candidates");
         return matches[0];
     }
     internal Peer(string name,bool read) {

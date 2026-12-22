@@ -4,6 +4,8 @@ We generally prefer generalized architectural solutions over special cases.
 
 Real-time audio paths must not allocate memory.
 
+Treat compiler warnings as errors in every C# and native build, including qualification executables. C# projects inherit the repository's `Directory.Build.props`; native CMake projects include `native/common/warnings.cmake`. Direct compiler invocations must enable the equivalent warning policy.
+
 Reflection should only be used to test internals when there is no structured alternative. Always prefer explicit testing interfaces first and internal members second before considering reflection.
 
 In general, the goal is always cross-platform behavioural parity. When exceptions are unavoidable they need to be discussed and then documented.

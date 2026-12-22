@@ -58,7 +58,7 @@ try {
     if ($FixtureA) {$arguments += @($FixtureA,$FixtureB)}
     if ($Interactive) {$arguments += '--interactive'}
     Run dotnet $arguments
-    if ($FixtureA) {Run "$native/windows_native_fault_tests.exe" @($FixtureA)}
+    if ($FixtureA) {Run "$native/windows_native_fault_tests.exe" @($FixtureA,"$build/consumer/b2-fixture-a.ids")}
     else {Write-Host 'Native WinRT virtual traffic unavailable/not requested; not qualified.'}
 } finally {
     if (Test-Path $build) {Remove-Item $build -Recurse -Force}

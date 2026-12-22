@@ -132,11 +132,18 @@ On Windows with native-architecture .NET 10 SDK, CMake, and MSVC/Windows SDK:
 ./tests/windows/run.ps1 -Architecture x64
 ```
 
-For a desktop virtual MIDI test, start loopMIDI and create exactly two
-uniquely named ports, e.g. `DQD-B2-A` and `DQD-B2-B`. Only these named,
-explicitly selected virtual ports will receive test output. Close unrelated
-applications using them. Do not substitute a physical port. The script
-prompts to remove/recreate A, leaving B alone:
+For a desktop virtual MIDI test, start loopMIDI with the two intended fixture
+ports **absent** (delete any existing `DQD-B2-A` and `DQD-B2-B` first). Close
+unrelated applications using virtual MIDI; never substitute a physical port.
+The consumer prompts you to create A and B individually, then to
+remove/recreate A while B stays alive. On Windows 10 the observed loopMIDI
+input names can carry a numeric suffix (e.g. `DQD-B2-A [1]`), and both WinRT
+outputs can be named `MIDI`. The harness selects the one new input and one new
+output in the isolated topology delta, not by matching directional display
+names, parsing opaque ID spelling, or enumeration position. It requires
+unique independent WinMM fixture names and corroborates the input label;
+exact IDs are then used in every context. It fails closed on an ambiguous
+delta or unrelated endpoint change.
 
 ```powershell
 ./tests/windows/run.ps1 -Architecture x64 -FixtureA DQD-B2-A -FixtureB DQD-B2-B -Interactive
@@ -148,10 +155,10 @@ it, and with native .NET 10 run in the extraction directory (no native SDK):
 ```powershell
 Get-Content revision.txt
 dotnet WindowsConsumer.dll DQD-B2-A DQD-B2-B --interactive
-./windows_native_fault_tests.exe DQD-B2-A
+./windows_native_fault_tests.exe DQD-B2-A b2-fixture-a.ids
 ```
 
-Both commands must finish successfully. Save combined output and identify the
+The consumer writes `b2-fixture-a.ids` beside its DLL only on success; the fault executable reads the exact current directional IDs from that file. Do not change the fixture topology between the two commands. Both commands must finish successfully. Save combined output and identify the
 loopMIDI/provider version. The native fault executable is a separate test-only
 build, exercises actual FromIdAsync/port result guards using injected retirement,
 null/mismatch/HRESULT and cancellation barriers, actual unexpected watcher Stop

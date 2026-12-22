@@ -1,9 +1,9 @@
 name: Windows production transport
 on:
   push:
-    paths: ['native/**', 'src/**', 'tests/windows/**', '.github/workflows/windows-production.yml']
+    paths: ['Directory.Build.props', 'native/**', 'src/**', 'tests/windows/**', '.github/workflows/windows-production.yml']
   pull_request:
-    paths: ['native/**', 'src/**', 'tests/windows/**', '.github/workflows/windows-production.yml']
+    paths: ['Directory.Build.props', 'native/**', 'src/**', 'tests/windows/**', '.github/workflows/windows-production.yml']
   workflow_dispatch:
 permissions:
   contents: read

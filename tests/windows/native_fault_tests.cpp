@@ -1,6 +1,7 @@
 // Separate test-only build of the real backend. Never installed/copied to consumer.
 #define DM_WINDOWS_TEST_ONLY
 #include "../../native/windows/backend.cpp"
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <mmsystem.h>
@@ -50,13 +51,32 @@ void resume(dm_context& ctx) {
     {std::lock_guard lock(c.mutex);ctx.test.released=true;c.cv.notify_all();}
     until(ctx,[&]{return ctx.test.phase==TestPhase::None;},"test barrier not released");
 }
-dm_endpoint select(Context& context,const std::string& name,unsigned direction) {
-    auto& c=context.core();std::lock_guard lock(c.mutex);
-    dm_endpoint result{};unsigned count=0;
-    for(auto& o:c.observed)if(o.key&&o.info.direction==direction&&
-        name==std::string(reinterpret_cast<char*>(o.info.name),o.info.name_length)){result=o.info;++count;}
-    check(count==1,"fixture name must select exactly one WinRT endpoint");
+// The desktop consumer observed each isolated fixture creation and saved
+// the exact current input/output IDs; no display-name or ordinal association.
+struct FixtureIds {std::wstring input,output;};
+std::wstring wide_id(const std::string& value) {
+    check(!value.empty()&&value.size()<DM_TEXT,"nonempty bounded fixture ID");
+    const int length=static_cast<int>(value.size());
+    const int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,value.data(),length,nullptr,0);
+    check(n>0,"valid UTF-8 fixture ID");
+    std::wstring result(static_cast<size_t>(n),L'\0');
+    check(MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,value.data(),length,result.data(),n)==n,"convert fixture ID");
     return result;
+}
+FixtureIds load_fixture_ids(const char* path) {
+    std::ifstream file(path);
+    std::string input,output,extra;
+    check(bool(std::getline(file,input))&&bool(std::getline(file,output))&&!std::getline(file,extra),"exactly two fixture ID lines from successful consumer suite");
+    check(input!=output,"distinct directional fixture IDs");
+    return {wide_id(input),wide_id(output)};
+}
+dm_endpoint select_id(Context& context,std::wstring_view exact,unsigned direction) {
+    auto& c=context.core();std::lock_guard lock(c.mutex);
+    auto* identity=find_id(c,direction,exact);
+    check(identity!=nullptr,"exact chosen directional WinRT ID still present");
+    auto* observation=observed(c,identity->key,direction);
+    check(observation!=nullptr,"selected fixture enabled and observed");
+    return observation->info;
 }
 uint64_t begin_selected(Context& ctx,const dm_endpoint& e) {
     uint64_t gen=0;dm_error error{};
@@ -137,21 +157,27 @@ void actual_fault(Context& ctx,const dm_endpoint& selected,TestOpenFault fault) 
     else check(e.domain==DM_DOMAIN_ABI,"injected local null/mismatch diagnostic");
     cancel(ctx.ptr,gen);reclaimed(ctx,gen);
 }
+bool fixture_name(std::string_view label,std::string_view name) {
+    if(label==name)return true;
+    if(label.size()<=name.size()+3||!label.starts_with(name)||label.substr(name.size(),2)!=" ["||label.back()!=']')return false;
+    const auto digits=label.substr(name.size()+2,label.size()-name.size()-3);
+    return std::all_of(digits.begin(),digits.end(),[](char d){return d>='0'&&d<='9';});
+}
 struct WinmmSender {
     HMIDIOUT output=nullptr;
     explicit WinmmSender(const std::string& name){
         unsigned count=0,index=0;
         for(unsigned i=0;i<midiOutGetNumDevs();i++){
             MIDIOUTCAPSA caps{};check(midiOutGetDevCapsA(i,&caps,sizeof(caps))==MMSYSERR_NOERROR,"WinMM peer caps");
-            if(name==caps.szPname){++count;index=i;}
+            if(fixture_name(caps.szPname,name)){++count;index=i;}
         }
         check(count==1,"WinMM sender fixture unique");
         check(midiOutOpen(&output,index,0,0,CALLBACK_NULL)==MMSYSERR_NOERROR,"WinMM sender open");
     }
     ~WinmmSender(){if(output)midiOutClose(output);}
 };
-void actual_receive_close(Context& ctx,const std::string& name){
-    auto& c=ctx.core();auto selected=select(ctx,name,DM_INPUT);auto gen=begin_selected(ctx,selected);
+void actual_receive_close(Context& ctx,const std::string& name,const FixtureIds& ids){
+    auto& c=ctx.core();auto selected=select_id(ctx,ids.input,DM_INPUT);auto gen=begin_selected(ctx,selected);
     publish_selected(ctx,gen);
     WinmmSender source(name);
     {std::lock_guard lock(c.mutex);c.test_receive_pause=true;c.test_receive_reached=false;}
@@ -174,8 +200,8 @@ void actual_receive_close(Context& ctx,const std::string& name){
     release(ctx.ptr,fresh);reclaimed(ctx,fresh);
     std::cout<<"B2-T7: PASS actual virtual receive callback paused across logical close, generation reclaimed\n";
 }
-void actual_pending(Context& ctx,const std::string& name) {
-    auto& c=ctx.core();auto selected=select(ctx,name,DM_INPUT);
+void actual_pending(Context& ctx,const FixtureIds& ids) {
+    auto& c=ctx.core();auto selected=select_id(ctx,ids.input,DM_INPUT);
     actual_fault(ctx,selected,TestOpenFault::NullResult);
     actual_fault(ctx,selected,TestOpenFault::Mismatch);
     actual_fault(ctx,selected,TestOpenFault::Error);
@@ -207,7 +233,7 @@ void actual_pending(Context& ctx,const std::string& name) {
     check(publish(ctx.ptr,gen,&e)==DM_STALE,"injected observed loss prevents publishing real result");
     cancel(ctx.ptr,gen);resume(*ctx.ptr);reclaimed(ctx,gen);
     check(begin(ctx.ptr,selected.presence,selected.selection[0],DM_INPUT,0,&gen,&e)==DM_STALE,"stale input selection");
-    auto replacement=select(ctx,"injected reappearance",DM_INPUT);
+    auto replacement=select_id(ctx,ids.input,DM_INPUT);
     gen=begin_selected(ctx,replacement);publish_selected(ctx,gen);
     dm_terminal t{};close_route(ctx.ptr,gen,&t);check(t.reason==DM_CLOSE,"fresh candidate closes");
     release(ctx.ptr,gen);reclaimed(ctx,gen);
@@ -215,7 +241,7 @@ void actual_pending(Context& ctx,const std::string& name) {
 
     // Output is explicitly identified fixture. Inject observed retirement before
     // actual SendBuffer guard; no traffic should be emitted.
-    auto output=select(ctx,name,DM_OUTPUT);auto outgen=begin_selected(ctx,output);publish_selected(ctx,outgen);
+    auto output=select_id(ctx,ids.output,DM_OUTPUT);auto outgen=begin_selected(ctx,output);publish_selected(ctx,outgen);
     arm(*ctx.ptr,TestPhase::BeforeSend);
     dm_status result=DM_FAILED;
     std::thread sender([&]{uint8_t b[]={0xc0,0};dm_error send_error{};result=send(ctx.ptr,outgen,b,2,&send_error);});
@@ -238,6 +264,7 @@ void actual_pending(Context& ctx,const std::string& name) {
 }
 int main(int argc,char** argv) {
     try {
+        check(argc==1||argc==3,"usage: windows_native_fault_tests [fixture-name exact-id-file]");
         dm_api api{};check(dqd_midi_get_api(DM_VERSION,sizeof(api),&api)==DM_OK&&api.flags==1,"test-only table");
         callback_model();
         std::cout<<"B2-T7: PASS late generation and expired weak core (modeled error/callback)\n";
@@ -248,15 +275,16 @@ int main(int argc,char** argv) {
             Context ctx;
             actual_observer_recovery(ctx);
             std::cout<<"B2-T1: PASS injected partial start and fresh actual watcher create\n";
-            if(argc==2){
-                actual_receive_close(ctx,argv[1]);
-                actual_pending(ctx,argv[1]);
+            if(argc==3){
+                const auto ids=load_fixture_ids(argv[2]);
+                actual_receive_close(ctx,argv[1],ids);
+                actual_pending(ctx,ids);
                 // A separate context has the real fixture name, not the injected replacement label.
                 Context pending;
                 arm(*pending.ptr,TestPhase::AfterIssue);
-                auto g=begin_selected(pending,select(pending,argv[1],DM_INPUT));
+                auto g=begin_selected(pending,select_id(pending,ids.input,DM_INPUT));
                 wait_barrier(*pending.ptr);
-                dm_error e{};check(publish(pending.ptr,g,&e)==DM_PENDING,"not publishable while native issue paused");
+                dm_error pending_error{};check(publish(pending.ptr,g,&pending_error)==DM_PENDING,"not publishable while native issue paused");
                 pending.verify_shutdown(); // stop releases test barrier and cancels/reclaims
                 std::cout<<"B2-T6: PASS shutdown after actual async issue before publication (OS may already have completed)\n";
             }
