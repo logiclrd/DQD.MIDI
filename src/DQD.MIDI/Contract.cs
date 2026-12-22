@@ -6,7 +6,7 @@ public enum MidiDirection { Input, Output }
 public enum GroupSupport { Unknown, Unsupported, Supported }
 public enum TerminalReason { Closed = 1, EndpointLost, GroupLost, RouteFailure, HistoryLost, Overload, ContextDisposed, BackendFailure }
 public enum TopologyChangeKind { Upsert = 1, Removed, Invalidated, Recovered }
-public enum MidiFailure { Unavailable, Incompatible, Stale, Unsupported, NativeFailure, Capacity, Closed, HistoryLost, ProcessInitializationRequired }
+public enum MidiFailure { Unavailable, Incompatible, Stale, Unsupported, NativeFailure, Capacity, Closed, HistoryLost, ProcessInitializationRequired, MainThreadDispatcherRequired, MainThreadDispatchFailed, ProcessInitializationInProgress }
 
 public sealed record MidiDiagnostic(string Operation, uint NativeDomain, long NativeCode, string Message);
 public sealed class MidiTransportException(MidiFailure failure, MidiDiagnostic diagnostic) : Exception(diagnostic.Message)

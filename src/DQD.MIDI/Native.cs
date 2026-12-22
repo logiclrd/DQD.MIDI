@@ -7,9 +7,10 @@ namespace DQD.MIDI;
 
 internal static unsafe class Native
 {
-    internal const uint Version = 2;
+    internal const uint Version = 3;
     internal const int Text = 512, MaxEndpoints = 64, MaxConnections = 64;
-    internal enum Status : int { Ok, Empty, Pending, Stale, Unsupported, Failed, Capacity, Terminal, Closed, Incompatible, History, InitializationRequired }
+    internal enum Status : int { Ok, Empty, Pending, Stale, Unsupported, Failed, Capacity, Terminal, Closed, Incompatible, History, InitializationRequired, DispatchRequired, DispatchFailed, InitializationInProgress, PrepareMainPending }
+    internal enum PrepStage : uint { Begin, BeginDispatch, IsMain, Main, Commit, Abandon }
     [StructLayout(LayoutKind.Sequential)]
     internal struct Error { internal long Code; internal uint Domain, Length; internal fixed byte Bytes[Text]; }
     [StructLayout(LayoutKind.Sequential)]
@@ -33,7 +34,7 @@ internal static unsafe class Native
     {
         internal uint Version, Size, Flags, Reserved;
         internal delegate* unmanaged[Cdecl]<long> Frequency, Timestamp;
-        internal delegate* unmanaged[Cdecl]<Error*, Status> InitializeProcess;
+        internal delegate* unmanaged[Cdecl]<uint, ulong*, Error*, Status> InitializeProcess;
         internal delegate* unmanaged[Cdecl]<nint*, Error*, Status> Create;
         internal delegate* unmanaged[Cdecl]<nint, void> Shutdown, Destroy;
         internal delegate* unmanaged[Cdecl]<nint, ulong> Activity;
@@ -89,6 +90,9 @@ internal static unsafe class Native
             Status.Capacity => MidiFailure.Capacity, Status.Closed or Status.Terminal => MidiFailure.Closed,
             Status.Incompatible => MidiFailure.Incompatible, Status.History => MidiFailure.HistoryLost,
             Status.InitializationRequired => MidiFailure.ProcessInitializationRequired,
+            Status.DispatchRequired => MidiFailure.MainThreadDispatcherRequired,
+            Status.DispatchFailed => MidiFailure.MainThreadDispatchFailed,
+            Status.InitializationInProgress => MidiFailure.ProcessInitializationInProgress,
             _ => MidiFailure.NativeFailure
         }, Diagnostic(op, error, status.ToString()));
     internal static MidiEndpoint Convert(object owner, Endpoint e)

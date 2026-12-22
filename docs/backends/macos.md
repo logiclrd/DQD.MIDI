@@ -8,7 +8,7 @@ supported host contract, not the historical result.
 ## Supported host process contract (ratified continuation)
 
 On macOS, the application must explicitly call
-`MidiContext.TryInitializeProcess()` before any other same-process integration
+`MidiContext.TryInitializeProcess(dispatchToMainThread)` before any other same-process integration
 initializes or independently uses CoreMIDI. After preparation, use DQD.MIDI
 exclusively in that process for its lifetime, including dependencies.
 Other processes, system services, drivers and hardware are unaffected.
@@ -19,6 +19,11 @@ preparation means the library established its own anchor, not that its caller
 honored the contract or that future context/endpoint availability is guaranteed.
 Ordinary `TryCreate()` is required to reject an unprepared process distinctly,
 without activation. Windows/Linux retain ordinary no-preparation creation.
+On macOS 15+ with the UMP metadata manager, supply a main-thread
+dispatcher and continue serving the actual OS main loop for the lifetime
+of metadata. The private first-client owner and the host main loop are
+separate obligations. Older runtimes need no dispatcher. Successful
+preparation does not prove future loop service.
 See [transport contract](../transport.md) and [private ABI](../native-abi.md).
 
 The continuing native first-client test preserves the three isolated
@@ -30,7 +35,25 @@ A future OS may deliver notifications even before servicing that loop
 (exit 0); this does not broaden the supported contract. The serviced prior
 owner remains a positive control.
 
-## Implementation in the continuation (blocked at second architectural gate)
+## Second continuation (main-thread implementation; qualification pending)
+
+The matched v3 ABI separates anchor readiness, verified main-thread manager
+setup, and final process readiness. Missing service does not activate
+CoreMIDI; overlapping setup returns in-progress. The managed posting
+transaction has bounded completion after enqueue, one-shot action ownership,
+native transaction/phase checks and fail-closed abandonment. Native manager
+registration/getters run on the OS main thread only; subsequent notification
+callbacks maintain a bounded plain-value mirror keyed by exact ref/direction.
+Mirror and ingress fences share the registration guard. Group updates
+conservatively retire associated selections immediately, even if final
+masks match. The owner reads copied values only. Cache/history loss is
+diagnosed; a fresh main-thread observation may support explicit refresh,
+never restore previous selection tokens. No managed dispatcher or caller
+state is held by native infrastructure. Both actual macOS architectures
+must qualify this implementation and the independent mutable fixture.
+No new actual metadata qualification is claimed yet.
+
+## Historical first continuation (blocked at second architectural gate)
 
 The matched v2 ABI exposes an explicit process preparation entry. Negotiating
 the table and an unprepared raw context creation perform no CoreMIDI call or

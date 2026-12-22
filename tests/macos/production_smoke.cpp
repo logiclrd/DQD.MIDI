@@ -1,6 +1,8 @@
 // Actual production native ABI; fresh process, no same-process CoreMIDI peer.
 #include "dqd_midi.h"
 #include <dlfcn.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <pthread.h>
 #include <array>
 #include <thread>
 #include <chrono>
@@ -36,6 +38,7 @@ int main(int argc,char** argv){
     auto bootstrap=reinterpret_cast<Bootstrap>(dlsym(image,"dqd_midi_get_api"));
     CHECK(bootstrap);
     dm_api api{};
+    CHECK(bootstrap(2,sizeof api,&api)==DM_INCOMPATIBLE&&api.version==0);
     CHECK(bootstrap(1,168,&api)==DM_INCOMPATIBLE&&api.version==0);
     CHECK(bootstrap(DM_VERSION,168,&api)==DM_INCOMPATIBLE&&api.version==0);
     CHECK(bootstrap(DM_VERSION,sizeof api,&api)==DM_OK&&api.flags==0&&api.initialize_process);
@@ -44,12 +47,29 @@ int main(int argc,char** argv){
     const auto after_preflight=thread_count();
     CHECK(after_load==after_preflight);
     std::printf("Production preflight process threads before/after-load/prerequisite=%u/%u/%u\n",before_load,after_load,after_preflight);
+    uint64_t token=0;
+    auto missing=api.initialize_process(DM_PREP_BEGIN,&token,&error);
+    CHECK(missing==DM_DISPATCH_REQUIRED||missing==DM_OK);
+    if(missing==DM_DISPATCH_REQUIRED)CHECK(thread_count()==after_preflight&&token==0);
     std::array<std::thread,8> threads;
     std::array<dm_status,8> results{};
     std::array<dm_error,8> errors{};
-    for(unsigned i=0;i<threads.size();++i)threads[i]=std::thread([&,i]{results[i]=api.initialize_process(&errors[i]);});
+    std::array<uint64_t,8> tokens{};
+    for(unsigned i=0;i<threads.size();++i)threads[i]=std::thread([&,i]{results[i]=api.initialize_process(DM_PREP_BEGIN_DISPATCH,&tokens[i],&errors[i]);});
     for(auto& thread:threads)thread.join();
-    for(unsigned i=0;i<results.size();++i)status(results[i],errors[i]);
+    unsigned pending=0;
+    for(unsigned i=0;i<results.size();++i){
+        if(results[i]==DM_PREPARE_MAIN_PENDING){++pending;token=tokens[i];}
+        else CHECK(results[i]==DM_INITIALIZATION_IN_PROGRESS||results[i]==DM_OK);
+    }
+    if(missing==DM_DISPATCH_REQUIRED){
+        CHECK(pending==1&&pthread_main_np());
+        CHECK(api.create(&ctx,&error)==DM_INITIALIZATION_REQUIRED&&!ctx);
+        status(api.initialize_process(DM_PREP_IS_MAIN,&token,&error),error);
+        status(api.initialize_process(DM_PREP_MAIN,&token,&error),error);
+        CHECK(api.create(&ctx,&error)==DM_INITIALIZATION_REQUIRED&&!ctx);
+        status(api.initialize_process(DM_PREP_COMMIT,&token,&error),error);
+    }else CHECK(!pending);
     const auto prepared=thread_count();
     auto create=[&]{
         dm_context* c=nullptr;dm_error e{};auto result=api.create(&c,&e);status(result,e);CHECK(c);
@@ -65,7 +85,7 @@ int main(int argc,char** argv){
     api.shutdown(second);api.destroy(second);
     const auto after_last=thread_count();
     const auto t0=clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID);
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    (void)CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.5,false);
     const auto t1=clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID);
     const auto idle=thread_count();
     std::printf("Production isolated process threads prepared/last/idle=%u/%u/%u; process CPU ns in 500ms idle=%llu\n",
@@ -77,7 +97,7 @@ int main(int argc,char** argv){
     image=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL|RTLD_NOLOAD);CHECK(image);
     bootstrap=reinterpret_cast<Bootstrap>(dlsym(image,"dqd_midi_get_api"));CHECK(bootstrap);
     CHECK(bootstrap(DM_VERSION,sizeof api,&api)==DM_OK&&api.flags==0);
-    status(api.initialize_process(&error),error);ctx=create();api.shutdown(ctx);api.destroy(ctx);
+    status(api.initialize_process(DM_PREP_BEGIN,&token,&error),error);ctx=create();api.shutdown(ctx);api.destroy(ctx);
     CHECK(dlclose(image)==0);
     std::printf("Production raw macOS ABI smoke PASS: %u assertions; no traffic tested\n",assertions);
 }

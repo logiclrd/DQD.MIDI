@@ -5,7 +5,7 @@ described in [Linux backend](backends/linux.md); platform qualification is separ
 The sole managed project targets net10.0. The logical library name is
 DQD.MIDI.Native; the runtime resolves it normally. Eventual native assets
 are runtimes/{win,linux,osx}-{x64,arm64}/native/ with conventional
-.dll, lib*.so or lib*.dylib names; no caller resolver or UI pump.
+.dll, lib*.so or lib*.dylib names; no caller resolver or UI framework dependency.
 DQD.ForkPTY uses ordinary resolution and RID asset packaging; unlike its
 platform-specific interop classes, this project uses one neutral class.
 The project intentionally cannot pack until production assets exist. The
@@ -14,7 +14,7 @@ it. No native call is made merely by loading the assembly.
 
 ## Process preparation
 
-Call `MidiContext.TryInitializeProcess()` at application startup before
+Call `MidiContext.TryInitializeProcess(dispatchToMainThread)` at application startup before
 independent CoreMIDI use by any component in the process. On macOS this
 affirms that DQD.MIDI owns first and exclusive CoreMIDI use for the process
 lifetime. This includes dependencies; it does not prohibit other processes,
@@ -27,6 +27,25 @@ The native macOS anchor persists across zero contexts until process exit.
 `TryCreate()` without successful preparation on macOS fails with
 `MidiFailure.ProcessInitializationRequired` (not a test for prior use).
 Each context must independently establish trustworthy history.
+On macOS 15+ the CoreMIDI UMP endpoint manager requires an actual OS
+main-thread execution service and ongoing native main-event-loop service.
+Supply an `Action<Action>` which posts the supplied action once to that
+thread and returns promptly; the library runs inline if already on that
+thread. Missing service is rejected before activating CoreMIDI, even
+on main. Off-main preparation waits at most ten seconds after the
+dispatcher returns for completion. Concurrent setup returns
+`ProcessInitializationInProgress`; it never waits for the other caller.
+Throwing, running on a wrong thread, or timing out produces
+`MainThreadDispatchFailed`; late/duplicate actions cannot commit.
+Once native activation has occurred a failed preparation is fail-closed:
+restart the process. The dispatcher is never retained for later use.
+An enqueue return is not execution, and successful preparation cannot
+verify ongoing native main-loop service. On genuinely older macOS the
+optional manager is absent; support not otherwise established is unknown
+and no dispatcher is required. The private CoreMIDI worker remains
+independent; normal synchronous transport calls do not post or pump main.
+Recovery after metadata history loss requires a trustworthy native mirror,
+then an explicit context Refresh.
 On Linux and Windows process preparation is a no-op with respect to native
 infrastructure; ordinary context creation needs no preparation. ABI/load
 preflight may still fail. Use matching native/managed versions; independent
@@ -39,7 +58,7 @@ dependencies, and explicitly prepare before independent CoreMIDI access.
 
     using DQD.MIDI;
     // At application startup: on macOS affirm first/exclusive CoreMIDI use.
-    var preparation = MidiContext.TryInitializeProcess();
+    var preparation = MidiContext.TryInitializeProcess(dispatchToMainThread: PostToHostMain);
     if (!preparation.IsInitialized)
     {
         // Optional feature: inspect preparation.Error?.Diagnostic.
@@ -72,6 +91,15 @@ dependencies, and explicitly prepare before independent CoreMIDI access.
             midi.WaitForActivity(observed, stop); // transport consumer thread
         }
     }
+
+Here `PostToHostMain(Action)` is supplied by the host, not by DQD.MIDI:
+use the host's actual main-thread dispatcher, not an arbitrary managed
+synchronization context. In a headless macOS application, start on the
+native main thread, enqueue actions to a thread-safe queue, and service
+the queue and CoreFoundation native main loop there; run the consumer
+above on a separate thread. See the executable test host in
+[tests/macos/Program.cs](../tests/macos/Program.cs). The library owns
+neither the host loop nor a permanent managed callback.
 
 For an explicitly selected output, use midi.OpenOutput(selectedOutput)
 and output.Send(new MidiMessage(0xc0, 42)) to send exactly C0 2A in group 0.

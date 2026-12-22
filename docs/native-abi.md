@@ -1,4 +1,4 @@
-# Private DQD.MIDI ABI v2 (B3)
+# Private DQD.MIDI ABI v3 (B3)
 
 Canonical header: [dqd_midi.h](../native/include/dqd_midi.h).
 Matched private releases, not third-party plugin ABI. One logical name;
@@ -32,14 +32,23 @@ allocation exceptions in create.
 
 ## Ownership and implementation requirements
 
-- ABI v2 adds required initialize_process(error) before create. No logical
+- ABI v3 replaces initialize_process(error) with initialize_process(stage, token*, error). No logical
   handle is returned. macOS establishes one process-resident anchor only on
   explicit successful preparation; create before completion returns
   DM_INITIALIZATION_REQUIRED without activating CoreMIDI. Native state is
   authoritative across managed load contexts using the same native image.
   Independent duplicate native images/versions need not cooperate.
   Windows/Linux preparation performs no infrastructure activation, and create
-  does not require it. ABI v1 is deliberately rejected, not reinterpreted.
+  does not require it. ABI v1/v2 are deliberately rejected, not reinterpreted.
+  Begin with/without a dispatcher capability flag; macOS 15+ rejects
+  missing capability without activation, starts the owner, then returns
+  PREPARE_MAIN_PENDING and a transaction token. IS_MAIN verifies native
+  thread identity, MAIN runs the actual manager setup, COMMIT enables
+  readiness only after success and ABANDON permanently fails an attempted
+  main phase. Tokens and phase checks exclude late/duplicate work.
+  In-progress Begin fails immediately. No reverse managed callback or
+  managed object crosses the ABI. Older macOS does not require the main
+  phase; Linux/Windows accept Begin as infrastructure no-op.
 - create returns reconciled context (subscription before snapshot) or no
   handle on failure; reclaim partially initialized resources first.
   snapshot copies current observation/revision atomically to caller storage.

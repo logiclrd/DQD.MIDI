@@ -26,7 +26,7 @@ internal static class Program
         Check(!MidiContext.TryCreate().IsAvailable,"fake advertised as production");
         Check(!MidiContext.TryInitializeProcess().IsInitialized,"test-only prep rejected");
         for(int i=0;i<10;i++)
-            Check(MidiContext.InitializeProcessForTest().IsInitialized&&Fixture.dm_test_contexts()==0);
+            Check(MidiContext.InitializeProcessForTest(_=>throw new Exception("no-op must not dispatch")).IsInitialized&&Fixture.dm_test_contexts()==0);
         Fixture.dm_test_mode(128);
         Check(MidiContext.InitializeProcessForTest().Error is { Failure:MidiFailure.NativeFailure,
             Diagnostic: { NativeCode:8, Operation:"initialize process" } });
@@ -265,6 +265,7 @@ internal static class Program
         Native.Api api=default;
         Check(Native.GetApi(99,(uint)sizeof(Native.Api),&api)==Native.Status.Incompatible);
         Check(Native.GetApi(1,168,&api)==Native.Status.Incompatible&&api.Version==0);
+        Check(Native.GetApi(2,(uint)sizeof(Native.Api),&api)==Native.Status.Incompatible&&api.Version==0);
         Check(Native.GetApi(Native.Version,168,&api)==Native.Status.Incompatible&&api.Version==0);
         Check(Native.GetApi(Native.Version,(uint)sizeof(Native.Api),&api)==Native.Status.Ok&&api.Complete);
         Check(api.Frequency()==Stopwatch.Frequency);

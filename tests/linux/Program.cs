@@ -112,7 +112,7 @@ internal static class Program
         Check(typeof(MidiContext).Assembly.GetName().Name=="DQD.MIDI"&&SeqFds()==fdBefore,"assembly load does not open sequencer");
         if(args.Contains("--prepare-first")){
             for(int i=0;i<20;i++)
-                Check(MidiContext.TryInitializeProcess().IsInitialized&&SeqFds()==fdBefore,"process prep before any context leaves sequencer closed");
+                Check(MidiContext.TryInitializeProcess(_=>throw new Exception("no-op preparation dispatched")).IsInitialized&&SeqFds()==fdBefore,"process prep before any context leaves sequencer closed");
             Console.WriteLine($"Prepare-first only: seq-fds={SeqFds()}, threads before/after={threadsBefore}/{Threads()}");
             var initialized=MidiContext.TryCreate();
             if(initialized.Context is {} prepared){
@@ -129,7 +129,7 @@ internal static class Program
             Console.WriteLine($"Availability error: {available.Error?.Failure}; {available.Error?.Diagnostic}; independent peer={peerRc}");
             Check(peerRc<0&&available.Error?.Diagnostic is { NativeDomain:7, NativeCode:<0, Operation:"initialize" },"actual native unavailability, not loader/empty/inventory error");
             Check(SeqFds()==fdBefore,"partial init did not leak");
-            for(int i=0;i<10;i++)Check(MidiContext.TryInitializeProcess().IsInitialized&&SeqFds()==fdBefore,"no-op preparation");
+            for(int i=0;i<10;i++)Check(MidiContext.TryInitializeProcess(_=>throw new Exception("no-op preparation dispatched")).IsInitialized&&SeqFds()==fdBefore,"no-op preparation");
             var afterPreparation=MidiContext.TryCreate();
             using(afterPreparation.Context)
                 Check(!afterPreparation.IsAvailable&&afterPreparation.Error?.Diagnostic is { NativeDomain:7, NativeCode:<0, Operation:"initialize" },"same service-unavailable result after prep");
@@ -395,7 +395,7 @@ internal static class Program
         }
         Until(()=>SeqFds()==fdBefore,"all sequencer descriptors released");
         int threadsAtPreparation=Threads();
-        for(int i=0;i<10;i++)Check(MidiContext.TryInitializeProcess().IsInitialized&&SeqFds()==fdBefore,"no-op preparation");
+        for(int i=0;i<10;i++)Check(MidiContext.TryInitializeProcess(_=>throw new Exception("no-op preparation dispatched")).IsInitialized&&SeqFds()==fdBefore,"no-op preparation");
         Console.WriteLine($"Process preparation: seq-fds={SeqFds()}, process threads before/after={threadsAtPreparation}/{Threads()}");
         using(var last=Context())Check(last.GetInventory().IsAuthoritative,"context recreation");
         Until(()=>SeqFds()==fdBefore,"recreated context released");

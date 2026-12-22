@@ -18,14 +18,18 @@ extern "C" {
 
 /* Matched private ABI: exact version, natural alignment (64-bit RIDs only).
  * All pointers passed across a call remain owned by the caller. */
-#define DM_VERSION 2u
+#define DM_VERSION 3u
 #define DM_TEXT 512u
 #define DM_MAX_ENDPOINTS 64u
 #define DM_MAX_CONNECTIONS 64u
 typedef struct dm_context dm_context;
 typedef int32_t dm_status;
 enum { DM_OK, DM_EMPTY, DM_PENDING, DM_STALE, DM_UNSUPPORTED, DM_FAILED,
-       DM_CAPACITY, DM_TERMINAL, DM_CLOSED, DM_INCOMPATIBLE, DM_HISTORY, DM_INITIALIZATION_REQUIRED };
+       DM_CAPACITY, DM_TERMINAL, DM_CLOSED, DM_INCOMPATIBLE, DM_HISTORY, DM_INITIALIZATION_REQUIRED, DM_DISPATCH_REQUIRED, DM_DISPATCH_FAILED,
+       DM_INITIALIZATION_IN_PROGRESS, DM_PREPARE_MAIN_PENDING };
+/* Process preparation transaction; token is returned by BEGIN_DISPATCH and
+ * required for MAIN/COMMIT/ABANDON. No managed callback crosses the ABI. */
+enum { DM_PREP_BEGIN, DM_PREP_BEGIN_DISPATCH, DM_PREP_IS_MAIN, DM_PREP_MAIN, DM_PREP_COMMIT, DM_PREP_ABANDON };
 enum { DM_INPUT, DM_OUTPUT };
 enum { DM_CLOSE=1, DM_ROUTE_LOST, DM_GROUP_LOST, DM_ROUTE_FAILURE,
        DM_HISTORY_LOST, DM_OVERLOAD, DM_DISPOSE, DM_BACKEND_FAILURE };
@@ -68,7 +72,7 @@ typedef struct dm_api {
     uint32_t version, size, flags, reserved; /* flags: bit 0=test-only */
     int64_t (DM_CALL *frequency)(void);
     int64_t (DM_CALL *timestamp)(void);
-    dm_status (DM_CALL *initialize_process)(dm_error*);
+    dm_status (DM_CALL *initialize_process)(uint32_t stage, uint64_t* token, dm_error*);
     dm_status (DM_CALL *create)(dm_context**, dm_error*);
     void (DM_CALL *shutdown)(dm_context*);
     void (DM_CALL *destroy)(dm_context*);

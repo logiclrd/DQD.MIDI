@@ -10,7 +10,9 @@ void diagnostic(dm_error* e, int64_t code, const char* text) noexcept {
     *e={}; e->domain=DM_DOMAIN_TEST; e->code=code;
     e->length=static_cast<uint32_t>(std::strlen(text)); std::memcpy(e->text,text,e->length);
 }
-dm_status DM_CALL initialize_process(dm_error* e) noexcept {
+dm_status DM_CALL initialize_process(uint32_t stage,uint64_t* token,dm_error* e) noexcept {
+    if(stage!=DM_PREP_BEGIN&&stage!=DM_PREP_BEGIN_DISPATCH)return DM_FAILED;
+    *token=0;
     if(fixture_mode.load()&128){diagnostic(e,8,"injected process preparation failure");return DM_FAILED;}
     return DM_OK;
 }

@@ -27,7 +27,7 @@ jobs:
           xcrun --sdk macosx clang++ --version
           sdk=$(xcrun --sdk macosx --show-sdk-path)
           headers="$sdk/System/Library/Frameworks/CoreMIDI.framework/Headers"
-          for hdr in MIDIUMPCI.h MIDIUMPFunctionBlock.h MIDIUMPEndpointManager.h MIDI2DeviceInfo.h MIDIUMPMutableEndpoint.h MIDIUMPMutableFunctionBlock.h; do
+          for hdr in MIDIMessages.h MIDIUMPCI.h MIDIUMPFunctionBlock.h MIDIUMPEndpointManager.h MIDI2DeviceInfo.h MIDIUMPMutableEndpoint.h MIDIUMPMutableFunctionBlock.h; do
             if test -f "$headers/$hdr"; then cat "$headers/$hdr"; else echo "Missing $hdr"; fi
           done
       - name: Build native backend and anchor fixture with warnings as errors
@@ -57,7 +57,7 @@ jobs:
           python3 - <<'PY'
           import subprocess
           results = {}
-          for mode in ("main", "offline", "metadata"):
+          for mode in ("main", "offline", "metadata", "wrong-thread", "throw", "late", "throw-after-post"):
               print("B3 real consumer mode:", mode, flush=True)
               try:
                   results[mode] = subprocess.run(["dotnet", "build-macos/consumer/MacConsumer.dll", "build-macos/macos_peer", mode], timeout=180).returncode

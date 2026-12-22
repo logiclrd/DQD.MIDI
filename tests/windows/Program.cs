@@ -92,7 +92,7 @@ internal static class Program
         Check(Apartment()==before,"assembly load leaves caller apartment unchanged");
         ApartmentSmoke(false);ApartmentSmoke(true); // no process preparation required
         var beforePreparation=Apartment();
-        for(int i=0;i<10;i++)Check(MidiContext.TryInitializeProcess().IsInitialized,"no-op process preparation");
+        for(int i=0;i<10;i++)Check(MidiContext.TryInitializeProcess(_=>throw new Exception("no-op preparation dispatched")).IsInitialized,"no-op process preparation");
         Check(Apartment()==beforePreparation,"preparation leaves caller apartment unchanged");
         ApartmentSmoke(false);ApartmentSmoke(true);
         Check(GetModuleHandle("DQD.MIDI.Native.dll")!=0,"pinned image remains loaded after contexts dispose");
@@ -436,7 +436,7 @@ internal static class Program
                 var before=Apartment();
                 using var process=Process.GetCurrentProcess();
                 var threads=process.Threads.Count;
-                for(int i=0;i<20;i++)Check(MidiContext.TryInitializeProcess().IsInitialized,"preparation before any native context");
+                for(int i=0;i<20;i++)Check(MidiContext.TryInitializeProcess(_=>throw new Exception("no-op preparation dispatched")).IsInitialized,"preparation before any native context");
                 Check(Apartment()==before,"no-op prep does not initialize caller apartment");
                 process.Refresh();
                 Console.WriteLine($"Preparation-only process threads before/after={threads}/{process.Threads.Count}");

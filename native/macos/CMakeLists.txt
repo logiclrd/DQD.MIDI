@@ -38,7 +38,7 @@ set_target_properties(DQD.MIDI.Native PROPERTIES
     INSTALL_NAME_DIR "@rpath" BUILD_WITH_INSTALL_NAME_DIR TRUE)
 add_executable(production_smoke ../../tests/macos/production_smoke.cpp)
 target_include_directories(production_smoke PRIVATE ../include)
-target_link_libraries(production_smoke PRIVATE Threads::Threads)
+target_link_libraries(production_smoke PRIVATE Threads::Threads "${COREFOUNDATION}")
 add_test(NAME production_raw_smoke COMMAND production_smoke $<TARGET_FILE:DQD.MIDI.Native>)
 set_tests_properties(production_raw_smoke PROPERTIES TIMEOUT 60)
 add_executable(macos_peer ../../tests/macos/peer.mm)

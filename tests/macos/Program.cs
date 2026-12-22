@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using DQD.MIDI;
@@ -116,6 +117,13 @@ internal static class Program
         Check(c.GetInventory().IsAuthoritative&&independent.GetInventory().IsAuthoritative,"initial authoritative inventories");
         var a=peer.Add(0);
         var source=Get(c,MidiDirection.Input,a.Source);var dest=Get(c,MidiDirection.Output,a.Dest);
+        OnMain(()=>{
+            using var ui=Context();ui.Refresh();
+            var endpoint=Find(ui,MidiDirection.Output,a.Dest);
+            Check(endpoint!=null,"main-thread synchronous refreshed exact endpoint");
+            using var output=ui.OpenOutput(endpoint!,0);
+            Check(output.Terminal==null,"main-thread synchronous open and disposal");
+        });
         var b=peer.Add(1);var otherSource=Get(c,MidiDirection.Input,b.Source);var otherDest=Get(c,MidiDirection.Output,b.Dest);
         Check(source.Name==otherSource.Name&&source.Detail!=otherSource.Detail&&!source.SamePresenceAs(otherSource),"duplicate Unicode names, distinct refs");
         Check(!Get(independent,MidiDirection.Input,a.Source).SamePresenceAs(source),"independent context identity");
@@ -217,7 +225,7 @@ internal static class Program
         using var c=Context();
         var result=peer.Command("metadata",allowUnavailable:true);
         if(result[0]=="UNAVAILABLE"){
-            Console.WriteLine("B3-T3 actual mutable fixture UNAVAILABLE; declaration/unknown capability is not positive metadata qualification.");return;
+            throw new Exception("B3-T3 actual mutable fixture UNAVAILABLE: "+string.Join(" ",result));
         }
         uint source=uint.Parse(result[1]),dest=uint.Parse(result[2]);
         var initialInput=Get(c,MidiDirection.Input,source);
@@ -243,26 +251,102 @@ internal static class Program
         Removed(c,source,dest);
         Console.WriteLine("B3-T3: actual directional discovered metadata and disable/restore");
     }
+    // Test host only: serve the actual native main loop, never pump inside
+    // ordinary transport calls. The dispatcher only enqueues a managed action.
+    [DllImport("/usr/lib/libSystem.B.dylib")]
+    private static extern int pthread_main_np();
+    [DllImport("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")]
+    private static extern int CFRunLoopRunInMode(nint mode,double seconds,byte returnAfterSourceHandled);
+    private static readonly ConcurrentQueue<Action> MainActions=new();
+    private static nint mainMode;
+    private static void Post(Action action)=>MainActions.Enqueue(action);
+    private static void Pump()
+    {
+        if(pthread_main_np()==0)throw new Exception("Not actual native main loop");
+        while(MainActions.TryDequeue(out var action))action();
+        _=CFRunLoopRunInMode(mainMode,0.01,0);
+    }
+    private static void OnMain(Action action)
+    {
+        var done=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Post(()=>{try{action();done.SetResult();}catch(Exception e){done.SetException(e);}});
+        done.Task.WaitAsync(Timeout).GetAwaiter().GetResult();
+    }
+    private static void Run(Task work,int seconds=90)
+    {
+        var limit=Stopwatch.StartNew();
+        while(!work.IsCompleted){
+            if(limit.Elapsed>TimeSpan.FromSeconds(seconds))throw new TimeoutException("Main-loop host work");
+            Pump();
+            Thread.Sleep(1);
+        }
+        work.GetAwaiter().GetResult();
+    }
+    private static void Missing()
+    {
+        Check(MidiContext.TryCreate().Error?.Failure==MidiFailure.ProcessInitializationRequired,"ordinary factory prerequisite");
+        if(OperatingSystem.IsMacOSVersionAtLeast(15))
+            Check(MidiContext.TryInitializeProcess().Error?.Failure==MidiFailure.MainThreadDispatcherRequired,"missing dispatcher prerequisite");
+    }
+    private static void DispatchFailureSuite(string mode)
+    {
+        Action? late=null;
+        Action<Action> dispatcher=mode switch {
+            "wrong-thread"=>action=>action(),
+            "throw"=>_=>throw new InvalidOperationException("host refused"),
+            "late"=>action=>Volatile.Write(ref late,action),
+            "throw-after-post"=>action=>{Volatile.Write(ref late,action);throw new InvalidOperationException("host threw after posting");},
+            _=>throw new ArgumentException(mode)
+        };
+        Run(Task.Run(()=>{
+            var result=MidiContext.TryInitializeProcess(dispatcher);
+            Check(result.Error?.Failure==MidiFailure.MainThreadDispatchFailed,$"{mode}: {result.Error?.Diagnostic}");
+            Check(!MidiContext.TryCreate().IsAvailable,"failed dispatch not ready");
+        }),30);
+        Volatile.Read(ref late)?.Invoke();
+        Check(!MidiContext.TryInitializeProcess(Post).IsInitialized&&!MidiContext.TryCreate().IsAvailable,"late/failed work cannot restore readiness");
+    }
     public static int Main(string[] args)
     {
         Console.WriteLine($"OS={RuntimeInformation.OSDescription}; process={RuntimeInformation.ProcessArchitecture}; runtime={RuntimeInformation.FrameworkDescription}; Stopwatch={Stopwatch.Frequency}");
-        Check(!MidiContext.TryCreate().IsAvailable&&MidiContext.TryCreate().Error?.Failure==MidiFailure.ProcessInitializationRequired,"ordinary factory prerequisite");
-        var preparation=Enumerable.Range(0,8).Select(_=>Task.Run(MidiContext.TryInitializeProcess)).ToArray();
-        Check(Task.WaitAll(preparation,Timeout),"concurrent process preparation completed");
-        foreach(var p in preparation)Check(p.Result.IsInitialized,$"prepare: {p.Result.Error?.Diagnostic}");
-        Check(MidiContext.TryInitializeProcess().IsInitialized,"repeat preparation");
-        using(var peer=new Peer(args[0]))
-        {
-            switch(args.Length>1?args[1]:"main")
-            {
-                case "main":MainSuite(peer);break;
-                case "offline":OfflineSuite(peer);break;
-                case "metadata":MetadataSuite(peer);break;
-                default:throw new ArgumentException("Unknown test mode.");
+        Check(pthread_main_np()!=0,"managed entry point on native main");
+        var cf=NativeLibrary.Load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
+        mainMode=Marshal.ReadIntPtr(NativeLibrary.GetExport(cf,"kCFRunLoopDefaultMode"));
+        Missing();
+        string mode=args.Length>1?args[1]:"main";
+        if(mode is "wrong-thread" or "throw" or "late" or "throw-after-post"){
+            if(OperatingSystem.IsMacOSVersionAtLeast(15))DispatchFailureSuite(mode);
+            else Console.WriteLine("metadata API unavailable on older runtime; dispatcher failure not applicable");
+        }else{
+            if(mode=="main"){
+                var result=MidiContext.TryInitializeProcess(_=>throw new Exception("main must not post"));
+                Check(result.IsInitialized,$"inline preparation: {result.Error?.Diagnostic}");
+            }else{
+                var preparation=Task.Run(()=>MidiContext.TryInitializeProcess(a=>Post(()=>{a();a();})));
+                if(OperatingSystem.IsMacOSVersionAtLeast(15)){
+                    Until(()=>!MainActions.IsEmpty,"worker posted to OS main");
+                    Check(MidiContext.TryInitializeProcess(Post).Error?.Failure==MidiFailure.ProcessInitializationInProgress,"nonblocking overlap on main");
+                    Check(MidiContext.TryCreate().Error?.Failure==MidiFailure.ProcessInitializationRequired,"pending transaction not ready");
+                }
+                Run(preparation);
+                Check(preparation.Result.IsInitialized,$"worker preparation, duplicate action: {preparation.Result.Error?.Diagnostic}");
             }
+            Check(MidiContext.TryInitializeProcess(_=>throw new Exception("repeat must not post")).IsInitialized,"repeat preparation");
+            Run(Task.Run(()=>{
+                using(var peer=new Peer(args[0]))
+                {
+                    switch(mode)
+                    {
+                        case "main":MainSuite(peer);break;
+                        case "offline":OfflineSuite(peer);break;
+                        case "metadata":MetadataSuite(peer);break;
+                        default:throw new ArgumentException("Unknown test mode.");
+                    }
+                }
+                OnMain(()=>{using var last=Context();Check(last.GetInventory().IsAuthoritative,"main context recreation after peer/context exit");last.Refresh();});
+            }),140);
         }
-        using(var last=Context())Check(last.GetInventory().IsAuthoritative,"context recreation after peer/context exit");
-        Console.WriteLine($"B3 production public consumer: {assertions} assertions");
+        Console.WriteLine($"B3 production public consumer {mode}: {assertions} assertions");
         return 0;
     }
 }
