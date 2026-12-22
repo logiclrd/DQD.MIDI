@@ -1,9 +1,9 @@
 name: Linux production transport
 on:
   push:
-    paths: ['native/**', 'src/**', 'tests/linux/**', '.github/workflows/linux-production.yml']
+    paths: ['Directory.Build.props', 'native/**', 'src/**', 'tests/linux/**', '.github/workflows/linux-production.yml']
   pull_request:
-    paths: ['native/**', 'src/**', 'tests/linux/**', '.github/workflows/linux-production.yml']
+    paths: ['Directory.Build.props', 'native/**', 'src/**', 'tests/linux/**', '.github/workflows/linux-production.yml']
   workflow_dispatch:
 jobs:
   linux-production:
