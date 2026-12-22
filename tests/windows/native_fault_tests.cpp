@@ -188,7 +188,13 @@ void actual_observer_recovery(Context& ctx){
     dm_error e{};dm_snapshot snap{};std::array<dm_endpoint,DM_MAX_ENDPOINTS> endpoints{};
     check(snapshot(ctx.ptr,&snap,endpoints.data(),DM_MAX_ENDPOINTS,&e)==DM_OK&&!snap.valid&&!snap.count&&e.domain,"nonauthoritative inventory diagnostic without active route");
     std::cout<<"Native fault checkpoint: unexpected stop observed; refresh owner\n";
+    {
+        std::lock_guard lock(c.mutex);
+        ctx.ptr->test_activation_fault={BootstrapStage::EnumerationFactory,CO_E_SERVER_STOPPING,1};
+    }
     check(refresh(ctx.ptr,&e)==DM_OK,"explicit reobserver");
+    check(ctx.ptr->test_activation.injected==1&&ctx.ptr->test_activation.retries>=1&&
+        ctx.ptr->test_activation.watch_starts==2,"explicit observer recovery tolerates one injected infrastructure failure");
     std::cout<<"Native fault checkpoint: reobserver returned\n";
     check(snapshot(ctx.ptr,&snap,endpoints.data(),DM_MAX_ENDPOINTS,&e)==DM_OK&&snap.valid,"authoritative reobserver");
     {
@@ -203,6 +209,83 @@ void actual_observer_recovery(Context& ctx){
     check(get_change(ctx.ptr,&change_record)==DM_OK&&change_record.kind==DM_INVALIDATED,"sticky invalidation retained during recovery");
     check(get_change(ctx.ptr,&change_record)==DM_OK&&change_record.kind==DM_RECOVERED,"recovery revision queued");
     std::cout<<"B2-T8: PASS actual unexpected watcher Stop, diagnostic, explicit reobserver, modeled old epoch\n";
+}
+unsigned attempts(const TestActivationTrace& trace,BootstrapStage stage){
+    return trace.attempts[static_cast<size_t>(stage)];
+}
+void check_preflight_failure(HRESULT hr,unsigned failures,unsigned retries,const char* why){
+    test_next_activation_fault={BootstrapStage::InputFactory,hr,failures};
+    dm_context* failed=nullptr;dm_error error{};
+    auto status=create(&failed,&error);
+    if(failed)destroy(failed);
+    check(status==DM_FAILED&&!failed,why);
+    check(error.domain==DM_DOMAIN_HRESULT&&error.code==hr,"exact HRESULT on bootstrap failure");
+    check(std::string_view(reinterpret_cast<const char*>(error.text),error.length).starts_with("RoGetActivationFactory(MidiInPort)"),
+        "failure identifies actual stage");
+    check(test_failed_activation.injected==retries+1&&test_failed_activation.retries==retries&&
+        attempts(test_failed_activation,BootstrapStage::InputFactory)==retries+1,"exact bounded attempt count");
+    check(test_failed_activation.watch_starts==0&&!attempts(test_failed_activation,BootstrapStage::InputSelector),
+        "no selector/registered watcher after failed preflight");
+    check(test_failed_startup.worker_finished&&test_failed_startup.watchers_released&&!test_failed_startup.cleanup_error.domain,
+        "failed bootstrap leaves no owner or watcher");
+}
+void activation_recovery_tests(){
+    // Fault injection only at the exact pre-watcher operation boundary. Real
+    // factories, selectors and watchers run on the succeeding attempt.
+    {
+        test_next_activation_fault={BootstrapStage::InputFactory,CO_E_SERVER_STOPPING,2};
+        Context ctx;
+        const auto& trace=ctx.ptr->test_activation;
+        check(trace.injected==2&&trace.retries>=2&&trace.retries<=ActivationBackoffMs.size()&&
+            attempts(trace,BootstrapStage::InputFactory)>=3&&trace.watch_starts==2,"factory recovers then starts exactly two watchers");
+        ctx.verify_shutdown();
+    }
+    {
+        test_next_activation_fault={BootstrapStage::OutputSelector,CO_E_SERVER_STOPPING,1};
+        Context ctx;
+        const auto& trace=ctx.ptr->test_activation;
+        check(trace.injected==1&&trace.retries>=1&&attempts(trace,BootstrapStage::OutputFactory)>=2&&
+            attempts(trace,BootstrapStage::OutputSelector)>=2&&trace.watch_starts==2,"selector retry repeats affected factory acquisition");
+        ctx.verify_shutdown();
+    }
+    check_preflight_failure(CO_E_SERVER_STOPPING,7,6,"persistent transient failure is bounded");
+    check(test_failed_activation.wait_ms==1575,"exact total scheduled retry wait");
+    check_preflight_failure(E_ACCESSDENIED,1,0,"access denied fails immediately");
+    check_preflight_failure(REGDB_E_CLASSNOTREG,1,0,"class unavailable fails immediately");
+    // The very same HRESULT after native watcher startup must NOT repeat
+    // bootstrap or register/start again. Normal partial-start cleanup applies.
+    test_partial_start=CO_E_SERVER_STOPPING;
+    dm_context* failed=nullptr;dm_error error{};
+    auto status=create(&failed,&error);
+    if(failed)destroy(failed);
+    check(status==DM_FAILED&&!failed&&error.domain==DM_DOMAIN_HRESULT&&error.code==CO_E_SERVER_STOPPING,
+        "server stopping after Start is not retried");
+    check(test_failed_activation.watch_starts==1&&test_failed_startup.input_stop_ack&&
+        test_failed_startup.worker_finished&&test_failed_startup.watchers_released&&!test_failed_startup.cleanup_error.domain,
+        "one actual watcher start, normal cleanup");
+    std::cout<<"B2-R1: PASS injected factory/selector recovery, exact bounded exhaustion, nontransient and post-Start failures\n";
+}
+void activation_backoff_shutdown(){
+    Context ctx;auto& c=ctx.core();
+    {
+        std::lock_guard lock(c.mutex);
+        ctx.ptr->test_activation_fault={BootstrapStage::InputFactory,CO_E_SERVER_STOPPING,7};
+        c.test_activation_pause=true;
+        lose(c,local_error(DM_HISTORY,"injected observation loss before Refresh"));
+    }
+    dm_status status=DM_FAILED;dm_error error{};
+    std::thread caller([&]{status=refresh(ctx.ptr,&error);});
+    try{
+        until(*ctx.ptr,[&]{return c.test_activation_reached;},"bootstrap retry wait reached");
+        {std::lock_guard lock(c.mutex);check(!c.ready,"no authoritative inventory while retrying");}
+        shutdown(ctx.ptr);
+    }catch(...){shutdown(ctx.ptr);caller.join();throw;}
+    caller.join();ctx.ptr->worker.join();
+    check(status==DM_CLOSED,"shutdown interrupts refresh backoff");
+    check(ctx.ptr->test_activation.injected==1&&ctx.ptr->test_activation.watch_starts==0&&
+        c.worker_finished&&!ctx.ptr->watchers[0].object&&!ctx.ptr->watchers[1].object&&
+        !c.cleanup_error.domain,"no reattempt/new watcher after canceled backoff, owner joined");
+    std::cout<<"B2-R2: PASS shutdown interrupts injected refresh bootstrap backoff\n";
 }
 void actual_fault(Context& ctx,const dm_endpoint& selected,TestOpenFault fault) {
     auto& c=ctx.core();
@@ -410,12 +493,12 @@ int main(int argc,char** argv) {
         late_cleanup_model();
         std::cout<<"B2-T7: PASS late generation and expired weak core (modeled error/callback)\n";
         std::cout<<"Native fault checkpoint: inject partial watcher startup failure\n";
-        test_partial_start=true;dm_context* failed=nullptr;dm_error e{};
+        test_partial_start=E_ACCESSDENIED;dm_context* failed=nullptr;dm_error e{};
         check(create(&failed,&e)!=DM_OK&&!failed,"partial start fails");
         std::cout<<"Native fault checkpoint: partial startup failure returned\n";
         check(e.domain==DM_DOMAIN_HRESULT&&e.code==E_ACCESSDENIED,"injected startup HRESULT preserved");
         const auto& cleanup=test_failed_startup;
-        std::cout<<"Partial-start cleanup: first watcher start ms="<<cleanup.input_start_ms
+        std::cout<<"Partial-start cleanup: bootstrap and first watcher start ms="<<cleanup.input_start_ms
             <<"; cleanup ms="<<cleanup.cleanup_ms<<"; input Stopped ack="<<cleanup.input_stop_ack
             <<"; owner joined="<<cleanup.worker_finished<<"; watchers released="<<cleanup.watchers_released
             <<"; cleanup error domain="<<cleanup.cleanup_error.domain<<"; code="<<cleanup.cleanup_error.code<<'\n';
@@ -447,6 +530,8 @@ int main(int argc,char** argv) {
             ctx.verify_shutdown();
             std::cout<<"Native fault checkpoint: destroy joined context\n";
         }
+        activation_recovery_tests();
+        activation_backoff_shutdown();
         actual_stop_drain();
         // Exercise the last-owner teardown/recreate boundary repeatedly on
         // the native-only caller, without relying on a .NET caller COM apartment

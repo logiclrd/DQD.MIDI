@@ -107,6 +107,98 @@ classifying the historical crash as a runner-only error.
   a provider failing to release ownership is not treated as normal operation
   or hidden by unlimited new tickets.
 
+## B2 follow-up: narrowly bounded watcher activation recovery
+
+After the B2 merge, [Windows x64 job 157332665268](https://github.com/logiclrd/DQD.MIDI/actions/runs/50963875761/job/157332665268)
+failed the first native fault repetition. The injected partial startup failure
+cleaned up (input Stopped acknowledged, worker joined, watchers released,
+cleanup diagnostic zero). The next owner's RoInitialize succeeded, then the
+input-selector checkpoint returned HRESULT 0x80080008,
+[`CO_E_SERVER_STOPPING`](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/705fb797-2175-4a90-b5a3-3918024b10b8).
+This is an explicit activation/server-stopping failure, not the previous
+unlocalized ARM64 access violation. The old checkpoint encompassed both
+RoGetActivationFactory and GetDeviceSelector, so it cannot establish which
+call or native server failed. The server's precise shutdown chronology is
+not known. ARM64 and non-Windows regressions passed that post-merge run.
+
+The watcher bootstrap now obtains both direction-specific selectors and the
+DeviceInformation statics before constructing, registering or starting
+either watcher. The exception scope is intentionally limited to those factory
+acquisitions and read-only selector calls. If and only if the HRESULT is
+CO_E_SERVER_STOPPING, release the affected apartment-local factory (including
+on exhaustion), wait 25, 50, 100, 200, 400, then 800 ms, and retry the affected
+operation; a selector retry re-acquires its factory first. Both directions
+and enumeration share **one** six-retry budget per initial bootstrap or
+explicit failed-observer Refresh (at most 1,575 ms scheduled wait in total,
+not a hard deadline on native calls or scheduling). Shutdown/invalidity
+interrupts backoff. Access denial, class/interface absence and all other
+errors fail immediately, retaining their exact native code and specific
+factory/selector diagnostic. A persistent server-stopping error fails with
+that exact HRESULT after the budget is spent. An invalid observer remains
+nonauthoritative on failed recovery; a later explicit Refresh has its own
+budget. No API/ABI change.
+
+There are **no retries** of CreateWatcher, registration, Start, Stop,
+FromIdAsync, port registration, SendBuffer or cleanup. In particular, this
+is not a retry of MIDI connections, nor a retry of a whole partially started
+watcher set. Existing observer fencing, old-generation retirement, bounded
+tickets, admission/drain gates, worker-local factories, exceptional async
+operation handoff and process-lifetime DLL-image pinning are unchanged.
+No process-global factory cache, caller apartment change, global MTA lease
+or permanent worker is introduced. Successful recovery is transparent to
+the public API; test-only logs distinguish the precise bootstrap stage and
+HRESULT, actual versus injected failure, and retry count/delay.
+
+Qualification includes a portable exact-code/aggregate-budget model and
+test-only injections at actual bootstrap boundaries, followed by real
+activation and watchers on success. Persistent stopping, nonretryable
+access denial and class absence, the same stopping HRESULT injected after
+an actual watcher Start (must not retry), explicit Refresh recovery and
+shutdown interrupting a deterministic backoff barrier are tested separately.
+An injected failure is not evidence of reproducing actual provider shutdown.
+**Corrective qualification complete:** production/test revision
+`03c34a019100dd7f5be724e3d36a0f46109d1e5c` (draft [PR #6](https://github.com/logiclrd/DQD.MIDI/pull/6)).
+[Windows CI 50968229252](https://github.com/logiclrd/DQD.MIDI/actions/runs/50968229252)
+passed native x64 and ARM64 on the first run: three policy repetitions
+(1,291 assertions each), three native fault repetitions (883 assertions each)
+and both production activation consumers (37 assertions each), zero compiler
+warnings/errors. All repetitions passed B2-R1/R2, explicit observer Refresh,
+partial-start cleanup, access-drain tests and eight standalone owner
+recreations. Final provider-held tickets x64 0/0/0, ARM64 1/0/0; neither
+proof of a leak nor proof of provider callback cessation. All bootstrap
+failures logged by the native tests were explicitly injected. The original
+server-stopping error did not recur spontaneously; the earlier ARM64 access
+violation likewise did not recur.
+[Common six-RID CI 50968229256](https://github.com/logiclrd/DQD.MIDI/actions/runs/50968229256)
+and [Linux production CI 50968229382](https://github.com/logiclrd/DQD.MIDI/actions/runs/50968229382)
+passed. Locally, portable Windows policy passed 1,291 assertions with
+warnings as errors and ASan/UBSan (leak detection disabled); common native
+ABI regression passed 14,270 assertions and 200 overflow/reopen cycles.
+
+User-reported x64 desktop retest following the request for this revision's
+artifact 17509198668: Windows 10 build 19045, .NET 10.0.16, unpackaged status
+15700, QPC 10 MHz, isolated loopMIDI A/B (provider version not reported).
+Actual ordinary consumer **PASS 1,380 assertions**; separate native fault
+tests **PASS 1,105 assertions**, zero provider-held tickets at final checkpoint.
+Both exact directional IDs were reused; stale selection/open/input/output
+guards held, fresh virtual I/O and unaffected B route passed. 100 real
+receive/open/close cycles took 199.0506 ms; process handles 410 to 400,
+threads 40 to 40 (process-wide measurements). Actual partial-start cleanup
+(bootstrap plus first watcher Start 15 ms, cleanup 0 ms at timer resolution,
+input Stopped acknowledged, joined and released, no cleanup error) and
+subsequent unforced recreation passed. Actual explicit observer Refresh
+recovered after an injected DeviceInformation factory stopping HRESULT;
+two injected input-factory failures and one output-selector failure recovered
+then successfully started actual watchers. Seven injected stopping failures
+exhausted the shared budget; access-denied/class-not-registered failed without
+retry; the same stopping HRESULT after actual Start did not retry. Shutdown
+interrupted the injected Refresh backoff. Actual receive-close/shutdown
+drains, native async/open/output guards and eight standalone owner recreations
+again passed. All logged bootstrap failures were injected; no spontaneous
+provider failure is claimed. No further required corrective B2 tests are
+outstanding on the qualified sources; actual ARM64 MIDI I/O and other
+previously deferred Q1 coverage remain deferred.
+
 ## Identity, observation and delivery
 
 Two exact selectors (input and output) drive direction-specific DeviceInterface
