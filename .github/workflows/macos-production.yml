@@ -64,13 +64,32 @@ jobs:
           python3 - <<'PY'
           import subprocess
           results = {}
-          for mode in ("main", "offline", "metadata", "metadata-static", "history", "ownership", "collectible", "wrong-thread", "throw", "late", "throw-after-post"):
+          for mode in ("main", "offline", "metadata-discovery", "metadata-notice", "history", "ownership", "collectible", "wrong-thread", "throw", "late", "throw-after-post"):
               print("B3 real consumer mode:", mode, flush=True)
               try:
                   results[mode] = subprocess.run(["dotnet", "build-macos/consumer/MacConsumer.dll", "build-macos/macos_peer", mode], timeout=180).returncode
               except subprocess.TimeoutExpired:
                   results[mode] = "timeout"
           print("Consumer mode results:", results, flush=True)
+          if any(result != 0 for result in results.values()):
+              raise SystemExit(1)
+          PY
+      # Keep the strict state-change tests visible and failing if the system
+      # cache never exposes the mutation; do not conflate with actual discovery
+      # or the equal-mask notification history qualification above.
+      - name: Strict provider Function Block and endpoint state transitions
+        if: always() && !cancelled()
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          results = {}
+          for mode in ("metadata", "metadata-static"):
+              print("B3 strict provider transition mode:", mode, flush=True)
+              try:
+                  results[mode] = subprocess.run(["dotnet", "build-macos/consumer/MacConsumer.dll", "build-macos/macos_peer", mode], timeout=180).returncode
+              except subprocess.TimeoutExpired:
+                  results[mode] = "timeout"
+          print("Strict provider transition results:", results, flush=True)
           if any(result != 0 for result in results.values()):
               raise SystemExit(1)
           PY

@@ -295,7 +295,7 @@ internal static class Program
         peer.Command("drop 0");Removed(survivor,pair.Source,pair.Dest);
         Console.WriteLine("B3-T6/T7 actual read/send/close/context-disposal overlap and canceled opens");
     }
-    private static void MetadataSuite(Peer peer)
+    private static void MetadataSuite(Peer peer,bool discoveryOnly=false)
     {
         if(!OperatingSystem.IsMacOSVersionAtLeast(15)){
             Console.WriteLine("B3-T3 optional manager absent on older runtime; actual discovery not exercised.");return;
@@ -336,6 +336,17 @@ internal static class Program
             Console.WriteLine("B3-T3 known-direction discovery FAILED; continuing actual Unknown-direction notification/history characterization.");
         }
         Check(input!.GetGroupSupport(3)==GroupSupport.Unknown&&output!.GetGroupSupport(5)==GroupSupport.Unknown,"no invented opposite-direction knowledge");
+        if(discoveryOnly){
+            // 26.x has independently demonstrated real directional publication
+            // on both architectures. Never accept a regression to Unknown there.
+            if(OperatingSystem.IsMacOSVersionAtLeast(26))
+                Check(known,"known directional metadata on qualified provider");
+            using var read=c.OpenInput(input!,5);using var write=c.OpenOutput(output!,3);
+            Check(read.Terminal==null&&write.Terminal==null,"actual directional selection remains addressable");
+            Console.WriteLine(known?"B3-T3 actual directional discovery PASS":
+                "B3-T3 provider direction unavailable; actual Unknown/addressability PASS, not known discovery");
+            return;
+        }
         using var route=c.OpenOutput(output!,3);
         var other=peer.Add(0);
         using var unrelated=c.OpenOutput(Get(c,MidiDirection.Output,other.Dest),3);
@@ -424,6 +435,72 @@ internal static class Program
         Check(fresh.Terminal!=null&&unrelated.Terminal==null,"restored static route retired independently");
         peer.Command("drop 0");Removed(c,other.Source,other.Dest);
         Console.WriteLine("B3-T3 actual static bidirectional metadata, partial subset and endpoint restore PASS; not dynamic directional disable/restore");
+    }
+    // The raw Apple-only observer established that an endpoint cache disable
+    // publishes an endpoint-update (not a removal) even when its cached groups
+    // and refs remain unchanged. Exercise that actual notification separately
+    // from strict mutable Function Block/endpoint-removal qualification.
+    private static void MetadataNoticeSuite(Peer peer)
+    {
+        if(!OperatingSystem.IsMacOSVersionAtLeast(15))return;
+        using var c=Context();
+        var p=peer.Command("metadata-static",allowUnavailable:true);
+        if(p[0]=="UNAVAILABLE")throw new Exception("Static metadata provider unavailable: "+string.Join(" ",p));
+        uint source=uint.Parse(p[1]),dest=uint.Parse(p[2]);
+        var input=Get(c,MidiDirection.Input,source);var output=Get(c,MidiDirection.Output,dest);
+        // On an older provider, wait briefly for asynchronous metadata
+        // convergence; on 26.x demand the proven positive cache behavior.
+        if(OperatingSystem.IsMacOSVersionAtLeast(26))
+            Until(()=>Find(c,MidiDirection.Input,source)?.GetGroupSupport(3)==GroupSupport.Supported&&
+                Find(c,MidiDirection.Output,dest)?.GetGroupSupport(3)==GroupSupport.Supported,"actual static bidirectional support");
+        else {
+            var delay=Stopwatch.StartNew();
+            while(delay.Elapsed<TimeSpan.FromSeconds(1)&&
+                (Find(c,MidiDirection.Input,source)?.GetGroupSupport(3)!=GroupSupport.Supported||
+                 Find(c,MidiDirection.Output,dest)?.GetGroupSupport(3)!=GroupSupport.Supported))Thread.Sleep(1);
+        }
+        input=Get(c,MidiDirection.Input,source);output=Get(c,MidiDirection.Output,dest);
+        var expected=input.GetGroupSupport(3);
+        Check((expected is GroupSupport.Unknown or GroupSupport.Supported)&&output.GetGroupSupport(3)==expected,
+            "consistent observed static direction knowledge");
+        Check(input.GetGroupSupport(5)==GroupSupport.Unknown&&output.GetGroupSupport(5)==GroupSupport.Unknown,"static complement stays unknown");
+        using var read=c.OpenInput(input,3);using var write=c.OpenOutput(output,3);
+        var other=peer.Add(0);using var unrelated=c.OpenOutput(Get(c,MidiDirection.Output,other.Dest),3);
+        DrainChanges(c);
+        Check(read.Terminal==null&&write.Terminal==null&&unrelated.Terminal==null,"routes live before actual notice");
+        peer.Command("drop-meta");
+        Until(()=>read.Terminal!=null&&write.Terminal!=null&&c.GetInventory().IsAuthoritative,"actual endpoint metadata notice fences both routes");
+        // A future provider may deliver a real removal rather than the
+        // observed equal-mask update. Neither permits the stale selections.
+        Check(read.Terminal!.Reason==TerminalReason.GroupLost||Find(c,MidiDirection.Input,source)==null,"input group epoch fenced or endpoint removed");
+        Check(write.Terminal!.Reason==TerminalReason.GroupLost||Find(c,MidiDirection.Output,dest)==null,"output group epoch fenced or endpoint removed");
+        Check(unrelated.Terminal==null,"unrelated endpoint survives metadata notice");
+        Throws<MidiTransportException>(()=>write.Send(new(0xc0,42)));
+        Throws<MidiTransportException>(()=>c.OpenInput(input,3));Throws<MidiTransportException>(()=>c.OpenOutput(output,3));
+        Console.WriteLine($"B3-T3 actual endpoint notification retirement: input={read.Terminal!.Reason} output={write.Terminal!.Reason} initialSupport={expected}");
+        DrainChanges(c);
+        p=peer.Command("restore-meta-endpoint");
+        source=uint.Parse(p[1]);dest=uint.Parse(p[2]);
+        bool sourceRestored=false,destRestored=false;
+        Until(()=>{
+            while(c.TryReadChange() is {} change){
+                if(change.Kind!=TopologyChangeKind.Upsert||change.Endpoint is not {} e)continue;
+                sourceRestored|=e.Direction==MidiDirection.Input&&e.Detail.StartsWith($"CoreMIDI source ref={source} ",StringComparison.Ordinal);
+                destRestored|=e.Direction==MidiDirection.Output&&e.Detail.StartsWith($"CoreMIDI destination ref={dest} ",StringComparison.Ordinal);
+            }
+            return sourceRestored&&destRestored&&Find(c,MidiDirection.Input,source)?.GetGroupSupport(3)==expected&&
+                Find(c,MidiDirection.Output,dest)?.GetGroupSupport(3)==expected;
+        },"actual static observed restore with new exact upserts");
+        Throws<MidiTransportException>(()=>c.OpenOutput(output,3));
+        using var freshRead=c.OpenInput(Get(c,MidiDirection.Input,source),3);
+        using var freshWrite=c.OpenOutput(Get(c,MidiDirection.Output,dest),3);
+        Check(freshRead.Terminal==null&&freshWrite.Terminal==null,"fresh selections after actual endpoint notification");
+        Check(unrelated.Terminal==null,"unrelated route survives restore");
+        peer.Command("drop-meta");
+        Until(()=>freshRead.Terminal!=null&&freshWrite.Terminal!=null,"second actual endpoint metadata notice");
+        Check(unrelated.Terminal==null,"unrelated route survives second metadata notice");
+        peer.Command("drop 0");Removed(c,other.Source,other.Dest);
+        Console.WriteLine("B3-T3 actual endpoint notification/history PASS (not a dynamic Function Block state change or proof of endpoint removal)");
     }
     // Test host only: serve the actual native main loop, never pump inside
     // ordinary transport calls. The dispatcher only enqueues a managed action.
@@ -555,6 +632,8 @@ internal static class Program
                         case "main":MainSuite(peer);break;
                         case "offline":OfflineSuite(peer);break;
                         case "metadata":MetadataSuite(peer);break;
+                        case "metadata-discovery":MetadataSuite(peer,discoveryOnly:true);break;
+                        case "metadata-notice":MetadataNoticeSuite(peer);break;
                         case "metadata-static":MetadataStaticSuite(peer);break;
                         case "history":HistorySuite(peer);break;
                         case "ownership":OwnershipSuite(peer);break;

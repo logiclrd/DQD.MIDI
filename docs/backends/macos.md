@@ -567,3 +567,72 @@ notification posting thread or claim successful group qualification from
 an incomplete observation. New macOS 26 jobs are queued, not inferred
 success or failure. No production behavior changes in this particular
 diagnostic refinement.
+
+## Fifth continuation — real provider discovery versus observed update history
+
+At diagnostic-only head `6772e0be5105c53e88590e7524dc140d5fa58ec0`,
+the independent raw observer (no DQD.MIDI loaded) and ordinary managed
+consumer confirmed the following on both Intel and ARM64 hosted targets:
+
+| Actual provider | Raw initial manager (preexisting) | Actual DQD group knowledge | Raw mutation behavior |
+| --- | --- | --- | --- |
+| macOS 15.8.3 | Dynamic blocks direction 0; static direction 0 | Unknown | No block-update, no changed group range or enabled flag in either live or newly initialized cache |
+| macOS 26.7.3 | Dynamic directions 1/2 at groups 3/5; static direction 3 at group 3 | Supported on local Output3/Input5, static Input3/Output3 | Preexisting observer retains original range/enabled; no block-update. Additional freshly initialized managers did not expose the endpoint during bounded observation |
+
+The user's independent Intel macOS 15.7.2 raw trace agrees with both 15
+hosted architectures: local reconfiguration 3/5 -> 4/6 -> 3/5 and
+block enable 1 -> 0 -> 1 succeeded locally; both live and freshly
+initialized raw caches retained direction 0, first 3/5, enabled 1.
+The preexisting observer had add=1, endpoint-update=1, block-update=0
+through all dynamic mutations; the second observer had no deliveries.
+For the static endpoint, local disable and restore succeeded, but
+raw refs remained present and block enabled remained 1. The preexisting
+observer's endpoint-update count progressed 1 -> 2 -> 3; no remove or
+block-update notice. The same static endpoint-update pattern occurred
+on both hosted 15 and 26 architectures. Totals are aggregate counts,
+not independently correlated to a specific endpoint; actual DQD static
+test on 26 additionally logged exact source and destination upserts.
+The raw observation does not prove native topology removal or physical
+delivery, and the fresh manager's absent endpoint on 26 does not prove
+the old provider state was published or removed.
+
+Actual current-head PR jobs:
+[15 Intel](https://github.com/logiclrd/DQD.MIDI/actions/runs/51126873412/job/157886890153),
+[15 ARM64](https://github.com/logiclrd/DQD.MIDI/actions/runs/51126873412/job/157886890257),
+[26 Intel](https://github.com/logiclrd/DQD.MIDI/actions/runs/51126873412/job/157886889558),
+[26 ARM64](https://github.com/logiclrd/DQD.MIDI/actions/runs/51126873412/job/157886890134).
+All four built with warnings as errors and passed native anchor 52,
+portable UMP 470, raw ABI 56, partial activation 14, controlled native
+471, cross-process history and real resource counts (respectively
+1662, 1652, 1705, 1668 assertions; 200 opens each, zero registered
+contexts/ports/routes after each teardown and peak callback ticket 1,
+idle 0). Public main (378), offline (23), history (46), ownership
+(155/156), collectible (9), four dispatch failures (6 each) passed.
+All four strict provider transition tests failed; macOS 26 both had
+positive real initial directional and static known discovery before
+dynamic disable ingress timeout and static source/destination removal
+timeout. Prior 26 Intel resource failure is retained as historical
+failure; current diagnostic-only source executed successfully.
+At this head Windows/Linux production PR passed, common five RIDs and
+Intel first-client passed; ARM64 macOS common/first-client cancelled,
+not executed failures. Prior common all six passed before the
+diagnostic-only commits.
+
+Qualification now separates `metadata-discovery` (requires real
+directional knowledge on the observed 26 provider; 15 Unknown is
+explicitly not known discovery) and `metadata-notice` (real static
+endpoint notification fences old routes before application change
+drain, preserves unrelated route, rejects stale reopen, waits for
+actual restoration upserts, opens fresh selections, and exercises a
+second notice). A provider that genuinely removes the refs is also
+allowed by the notice test. This test is not evidence of actual
+mutable block-state change or proof that disable removed the native
+endpoint. The two original strict modes `metadata` and
+`metadata-static` remain separate visible CI failures if their actual
+state-transition prerequisites cannot be observed. The new tests are
+automated; no further manual hardware/virtual mutation reruns required.
+No production change here, no inferred direction from UI hints,
+polling, active discovery, or invented loss/restoration. Actual
+dynamic capability changes remain controlled-policy coverage and
+a documented provider limitation pending Arc Direction disposition;
+do not describe the strict provider modes as passed.
