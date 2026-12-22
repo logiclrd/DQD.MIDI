@@ -145,6 +145,17 @@ unique independent WinMM fixture names and corroborates the input label;
 exact IDs are then used in every context. It fails closed on an ambiguous
 delta or unrelated endpoint change.
 
+On the Windows 10 desktop, both original WinRT connections reached EndpointLost,
+stale open/send/read were rejected, and B still received traffic after removal,
+but the original WinMM process continued to enumerate the removed fixture
+while retained B handles were open. For the removal/recreation phase the harness
+now uses fresh WinMM-only child processes for enumeration and replacement
+send/receive, while keeping the original B handle and DQD.MIDI connections alive.
+Both original exact WinRT IDs must disappear from the authoritative inventory
+before recreating A; the new directional presences and original B are checked
+again afterward. The tests do not assume that WinMM refreshes its enumeration
+in an existing process, nor that removing/recreating a port changes its native ID.
+
 ```powershell
 ./tests/windows/run.ps1 -Architecture x64 -FixtureA DQD-B2-A -FixtureB DQD-B2-B -Interactive
 ```

@@ -124,8 +124,51 @@ internal static class Program
         },$"watcher endpoint {dir}/{id}");
         return e!;
     }
-    private static Pair AddFixture(MidiContext c,string name) {
-        Check(Peer.Count(name,true)==0&&Peer.Count(name,false)==0,
+    // The original WinMM process may retain old enumeration entries while a
+    // different port is open. Keep B's original handle alive and use a newly
+    // launched WinMM-only peer to enumerate/open the replacement fixture.
+    private sealed class PeerChild : IDisposable {
+        private readonly Process process;
+        internal PeerChild(string mode,string name) {
+            string host=Environment.ProcessPath??throw new InvalidOperationException("Missing qualification process path");
+            var start=new ProcessStartInfo(host) { UseShellExecute=false, RedirectStandardOutput=true };
+            if(string.Equals(Path.GetFileNameWithoutExtension(host),"dotnet",StringComparison.OrdinalIgnoreCase))
+                start.ArgumentList.Add(typeof(Program).Assembly.Location);
+            start.ArgumentList.Add(mode);
+            start.ArgumentList.Add(name);
+            process=Process.Start(start)??throw new InvalidOperationException("Could not launch independent WinMM peer");
+        }
+        internal string Line() {
+            string line=process.StandardOutput.ReadLineAsync().WaitAsync(Timeout).GetAwaiter().GetResult()
+                ??throw new InvalidOperationException("Independent WinMM peer exited before its reply");
+            return line;
+        }
+        internal void Finish() {
+            Check(process.WaitForExit((int)Timeout.TotalMilliseconds),"independent WinMM peer exits");
+            Check(process.ExitCode==0,$"independent WinMM peer exit code {process.ExitCode}");
+        }
+        public void Dispose() {
+            try {
+                if(!process.HasExited) {
+                    try {process.Kill();} catch(InvalidOperationException) when(process.HasExited) {}
+                    process.WaitForExit((int)Timeout.TotalMilliseconds);
+                }
+            } finally {process.Dispose();}
+        }
+    }
+    private static (int Receivers,int Senders) FixtureCounts(string name,bool fresh) {
+        if(!fresh)return (Peer.Count(name,true),Peer.Count(name,false));
+        using var child=new PeerChild("--peer-count",name);
+        string reply=child.Line();
+        var fields=reply.Split(' ');
+        Check(fields.Length==3&&fields[0]=="COUNT",$"fresh WinMM peer count reply: {reply}");
+        int receivers=int.Parse(fields[1],System.Globalization.CultureInfo.InvariantCulture);
+        int senders=int.Parse(fields[2],System.Globalization.CultureInfo.InvariantCulture);
+        child.Finish();
+        return (receivers,senders);
+    }
+    private static Pair AddFixture(MidiContext c,string name,bool freshPeer=false) {
+        Check(FixtureCounts(name,freshPeer)==(0,0),
             $"WinMM fixture '{name}' must be absent before creation");
         var baseline=Endpoints(c);
         Console.WriteLine($"Create ONLY the loopMIDI virtual port '{name}', leave all other devices unchanged, then press Enter.");
@@ -140,9 +183,10 @@ internal static class Program
             Check(inputs.Length<=1&&outputs.Length<=1,"one newly created virtual route per direction; no ambiguous delta");
             input=inputs.SingleOrDefault();output=outputs.SingleOrDefault();
             if(input!=null)Check(Peer.IsFixtureName(input.Name,name),$"new input label '{input.Name}' corroborates fixture '{name}'");
-            int receivers=Peer.Count(name,true),senders=Peer.Count(name,false);
+            if(input==null||output==null)return false;
+            var (receivers,senders)=FixtureCounts(name,freshPeer);
             Check(receivers<=1&&senders<=1,"unique independent WinMM fixture names");
-            return input!=null&&output!=null&&receivers==1&&senders==1;
+            return receivers==1&&senders==1;
         },$"isolated watcher add and independent WinMM peer for '{name}'");
         var selectedInput=input??throw new InvalidOperationException("Missing input");
         var selectedOutput=output??throw new InvalidOperationException("Missing output");
@@ -296,26 +340,90 @@ internal static class Program
         Throws<MidiTransportException>(()=>output.Send(new MidiMessage(0xc0,0)));
         long before=Stopwatch.GetTimestamp();senderB.Send(0xc0,33);
         Compare(Read(unaffected),[0xc0,33],1,before,Stopwatch.GetTimestamp());
-        Until(()=>Peer.Count(a,true)==0&&Peer.Count(a,false)==0,"independent peer observes removed fixture");
-        var replacement=AddFixture(c,a);
+        Console.WriteLine("B2-T5: both lost terminals, stale input/open/output guards and original B connection verified.");
+        string oldInId=NativeId(oldIn),oldOutId=NativeId(oldOut);
+        Until(()=>Endpoints(c).All(e=>!(e.Direction==MidiDirection.Input&&e.Detail.EndsWith(": "+oldInId,StringComparison.Ordinal))&&
+            !(e.Direction==MidiDirection.Output&&e.Detail.EndsWith(": "+oldOutId,StringComparison.Ordinal))),
+            "both old directional WinRT IDs absent before recreation");
+        Throws<MidiTransportException>(()=>c.OpenOutput(oldOut));
+        (int Receivers,int Senders) counts=(-1,-1);
+        try {
+            Until(()=>{
+                counts=FixtureCounts(a,true);
+                if(counts!=(0,0))Thread.Sleep(150); // retry fresh enumeration without a process-launch spin
+                return counts==(0,0);
+            },"fresh independent peer observes removed fixture");
+        } catch(TimeoutException) {
+            Console.WriteLine($"Fresh WinMM process still enumerates removed '{a}': receivers={counts.Receivers}; senders={counts.Senders}");
+            throw;
+        }
+        Console.WriteLine($"Confirmed both old WinRT IDs absent and fresh WinMM process sees no '{a}' peer.");
+        var replacement=AddFixture(c,a,true);
         var nextIn=replacement.Input;var nextOut=replacement.Output;
         Check(!oldIn.SamePresenceAs(nextIn)&&!oldOut.SamePresenceAs(nextOut),"fresh observed presence");
         Check(other.SamePresenceAs(Endpoint(c,NativeId(other),MidiDirection.Input)),"unaffected presence");
-        Console.WriteLine($"old detail={oldIn.Detail}; recreated detail={nextIn.Detail}");
+        Console.WriteLine($"old input detail={oldIn.Detail}; recreated input detail={nextIn.Detail}; exact ID reused={oldInId==NativeId(nextIn)}");
+        Console.WriteLine($"old output detail={oldOut.Detail}; recreated output detail={nextOut.Detail}; exact ID reused={oldOutId==NativeId(nextOut)}");
+        Throws<MidiTransportException>(()=>c.OpenInput(oldIn));
         Throws<MidiTransportException>(()=>c.OpenOutput(oldOut));
-        using var sink=new Peer(a,true);
-        Throws<MidiTransportException>(()=>output.Send(new MidiMessage(0xc0,56)));
-        using var current=c.OpenOutput(nextOut);current.Send(new MidiMessage(0xc0,57));
-        Check(Read(sink)==0x39c0,"new generation reaches replacement; stale bytes not delivered");
-        Check(sink.Read()==null,"no extra replacement route bytes");
+        using(var sink=new PeerChild("--peer-receive",a)) {
+            // The independent child must have opened the fresh fixture before
+            // any attempt to send through the old or replacement connection.
+            Console.WriteLine(sink.Line()); // independent peer's selected index
+            Check(sink.Line()=="READY","replacement receiver opened in fresh process");
+            Throws<MidiTransportException>(()=>output.Send(new MidiMessage(0xc0,56)));
+            using var current=c.OpenOutput(nextOut);current.Send(new MidiMessage(0xc0,57));
+            Check(sink.Line()=="RECEIVED 000039C0","new generation reaches replacement; stale bytes not delivered");
+            sink.Finish(); // child also asserts no extra bytes
+        }
+        before=Stopwatch.GetTimestamp();
+        using(var current=c.OpenInput(nextIn))
+        using(var source=new PeerChild("--peer-send",a)) {
+            // Open the new input first, with both obsolete connection holders
+            // still alive. Bracket the independent process's actual MIDI send.
+            Console.WriteLine(source.Line());
+            Check(source.Line()=="SENT","replacement sender completed");
+            source.Finish();
+            Compare(Read(current),[0xc0,58],1,before,Stopwatch.GetTimestamp());
+            Check(input.TryRead()==null&&input.Terminal?.Reason==TerminalReason.EndpointLost,"old input not revived by replacement");
+        }
+        before=Stopwatch.GetTimestamp();senderB.Send(0xc0,34);
+        Compare(Read(unaffected),[0xc0,34],2,before,Stopwatch.GetTimestamp());
         var changes=new List<MidiTopologyChange>();while(c.TryReadChange() is {} change)changes.Add(change);
         Check(changes.Any(ch=>ch.Kind==TopologyChangeKind.Removed&&oldIn.SamePresenceAs(ch.Endpoint)),"queued removal retained");
+        Check(changes.Any(ch=>ch.Kind==TopologyChangeKind.Removed&&oldOut.SamePresenceAs(ch.Endpoint)),"queued output removal retained");
         Check(changes.Any(ch=>ch.Kind==TopologyChangeKind.Upsert&&nextIn.SamePresenceAs(ch.Endpoint)),"queued replacement retained");
-        Report("B2-T5","actual virtual removal/recreation, held topology drain, stale output rejected and unaffected route");
+        Check(changes.Any(ch=>ch.Kind==TopologyChangeKind.Upsert&&nextOut.SamePresenceAs(ch.Endpoint)),"queued output replacement retained");
+        Report("B2-T5","actual virtual removal/recreation, held topology drain, fresh input/output, stale guards and unaffected route");
         return replacement;
+    }
+    // These narrowly scoped child modes never activate DQD.MIDI. They
+    // provide fresh independent WinMM enumeration and byte oracles only.
+    private static bool RunPeerMode(string[] args) {
+        if(args.Length!=2)return false;
+        switch(args[0]) {
+            case "--peer-count":
+                Console.WriteLine($"COUNT {Peer.Count(args[1],true)} {Peer.Count(args[1],false)}");
+                return true;
+            case "--peer-receive":
+                using(var sink=new Peer(args[1],true)) {
+                    Console.WriteLine("READY");
+                    Console.WriteLine($"RECEIVED {Read(sink):X8}");
+                    Check(sink.Read()==null,"no extra replacement route bytes");
+                }
+                return true;
+            case "--peer-send":
+                using(var source=new Peer(args[1],false)) {
+                    source.Send(0xc0,58);
+                    Console.WriteLine("SENT");
+                }
+                return true;
+            default:return false;
+        }
     }
     private static int Main(string[] args) {
         try {
+            if(RunPeerMode(args))return 0;
             uint size=0;int package=GetCurrentPackageFullName(ref size,0);
             Console.WriteLine($"OS={Environment.OSVersion}; runtime={RuntimeInformation.FrameworkDescription}; process={RuntimeInformation.ProcessArchitecture}; OS architecture={RuntimeInformation.OSArchitecture}; Stopwatch.Frequency={Stopwatch.Frequency}; package status={package}");
             Check(package==15700,"unpackaged consumer");
