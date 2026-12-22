@@ -18,6 +18,7 @@
 #include <optional>
 #include <list>
 #include <future>
+#include <utility>
 
 using namespace dm_windows;
 using namespace winrt;
@@ -27,9 +28,32 @@ using namespace winrt::Windows::Devices::Midi;
 using namespace winrt::Windows::Storage::Streams;
 namespace {
 using Clock=std::chrono::steady_clock;
+static_assert(uint32_t(CO_E_SERVER_STOPPING)==ServerStopping);
+enum class BootstrapStage { InputFactory, InputSelector, OutputFactory, OutputSelector, EnumerationFactory, Count };
+const char* bootstrap_stage(BootstrapStage stage) noexcept {
+    switch(stage){
+        case BootstrapStage::InputFactory:return "RoGetActivationFactory(MidiInPort)";
+        case BootstrapStage::InputSelector:return "MidiInPort.GetDeviceSelector";
+        case BootstrapStage::OutputFactory:return "RoGetActivationFactory(MidiOutPort)";
+        case BootstrapStage::OutputSelector:return "MidiOutPort.GetDeviceSelector";
+        case BootstrapStage::EnumerationFactory:return "RoGetActivationFactory(DeviceInformation)";
+        default:return "watcher infrastructure";
+    }
+}
 #ifdef DM_WINDOWS_TEST_ONLY
 enum class TestPhase { None, BeforeIssue, AfterIssue, BeforeReady, BeforeSend };
-std::atomic<bool> test_partial_start{false};
+std::atomic<HRESULT> test_partial_start{S_OK};
+struct TestActivationFault {
+    BootstrapStage stage=BootstrapStage::Count;
+    HRESULT error=S_OK;
+    unsigned remaining=0;
+};
+struct TestActivationTrace {
+    std::array<unsigned,static_cast<size_t>(BootstrapStage::Count)> attempts{};
+    unsigned injected=0,retries=0,wait_ms=0,watch_starts=0;
+};
+thread_local TestActivationFault test_next_activation_fault;
+thread_local TestActivationTrace test_failed_activation;
 // Only populated by the create() caller after joining a failed startup owner.
 // The test must verify cleanup independently of the preserved first HRESULT.
 struct TestStartupCleanup {
@@ -221,16 +245,13 @@ struct Watch {
     std::array<TicketPtr,5> handlers{};
     unsigned registered=0;
     bool started=false;
-    void start(const std::shared_ptr<Core>& c,OwnerFactories& factories,unsigned dir,uint64_t epoch) {
-#ifdef DM_WINDOWS_TEST_ONLY
-        test_owner_checkpoint(dir==DM_INPUT?"input selector":"output selector");
-#endif
-        auto selector=dir==DM_INPUT?factories.in().GetDeviceSelector():factories.out().GetDeviceSelector();
+    void start(const std::shared_ptr<Core>& c,IDeviceInformationStatics2 const& enumeration,
+        hstring const& selector,unsigned dir,uint64_t epoch) {
         auto properties=single_threaded_vector<hstring>({L"System.Devices.InterfaceEnabled",L"System.ItemNameDisplay"});
 #ifdef DM_WINDOWS_TEST_ONLY
         test_owner_checkpoint(dir==DM_INPUT?"create input watcher":"create output watcher");
 #endif
-        object=factories.info().CreateWatcher(selector,properties,DeviceInformationKind::DeviceInterface);
+        object=enumeration.CreateWatcher(selector,properties,DeviceInformationKind::DeviceInterface);
         if(!object)throw local_error(DM_FAILED,"CreateWatcher returned null");
 #ifdef DM_WINDOWS_TEST_ONLY
         test_owner_checkpoint(dir==DM_INPUT?"register input callbacks":"register output callbacks");
@@ -455,6 +476,8 @@ struct dm_context {
     Request* refresh_request=nullptr;
 #ifdef DM_WINDOWS_TEST_ONLY
     TestControl test;
+    TestActivationFault test_activation_fault;
+    TestActivationTrace test_activation;
     TestOpenFault test_open_fault=TestOpenFault::None;
     int test_stop_direction=-1;
     HRESULT test_init_result=E_FAIL, test_apartment_result=E_FAIL;
@@ -516,6 +539,75 @@ void stop_watchers(dm_context& ctx) noexcept {
     for(auto& w:ctx.watchers)w.drain();
     for(auto& w:ctx.watchers)cleanup_failure(c,w.revoke());
 }
+// Retry only statics acquisition and read-only device selectors BEFORE either
+// watcher is constructed, registered or started. No caller can select/open
+// against this unready epoch. Do not wrap CreateWatcher, Start, FromIdAsync,
+// SendBuffer, callback registration, or any teardown operation in this policy.
+struct WatchBootstrap {
+    dm_context& ctx;
+    OwnerFactories& factories;
+    ActivationRetryBudget budget{};
+    template<class F> decltype(auto) step(BootstrapStage stage,F&& operation) {
+        const char* label=bootstrap_stage(stage);
+        try{
+#ifdef DM_WINDOWS_TEST_ONLY
+            test_owner_checkpoint(label);
+            ++ctx.test_activation.attempts[static_cast<size_t>(stage)];
+            auto& fault=ctx.test_activation_fault;
+            if(fault.stage==stage&&fault.remaining){
+                --fault.remaining;++ctx.test_activation.injected;
+                std::fprintf(stderr,"Injected bootstrap failure: %s HRESULT=0x%08lx\n",label,
+                    static_cast<unsigned long>(fault.error));
+                throw hresult_error(fault.error);
+            }
+#endif
+            return operation();
+        }catch(...){
+            auto error=caught(label);
+#ifdef DM_WINDOWS_TEST_ONLY
+            std::fprintf(stderr,"Bootstrap failure: %s domain=%u code=%ld\n",label,
+                static_cast<unsigned>(error.domain),static_cast<long>(error.code));
+#endif
+            throw error;
+        }
+    }
+    template<class F,class Reset> decltype(auto) retry(F&& operation,Reset&& reset) {
+        for(;;){
+            try{return operation();}
+            catch(const dm_error& error){
+                if(error.domain!=DM_DOMAIN_HRESULT||uint32_t(error.code)!=ServerStopping)throw;
+                // Release only the affected worker-local factory, including on
+                // exhaustion. A selector failure must not reuse that proxy.
+                reset();
+                auto delay=budget.next_delay_ms(error);
+                if(!delay)throw;
+                auto& c=*ctx.state;
+                std::unique_lock lock(c.mutex);
+#ifdef DM_WINDOWS_TEST_ONLY
+                ++ctx.test_activation.retries;ctx.test_activation.wait_ms+=delay;
+                std::fprintf(stderr,"Bootstrap recovery: CO_E_SERVER_STOPPING, retry %u after %u ms\n",
+                    budget.used,delay);
+                if(c.test_activation_pause){
+                    c.test_activation_reached=true;c.cv.notify_all();
+                    c.cv.wait(lock,[&]{return !c.test_activation_pause||c.stopped||!c.valid;});
+                }
+#endif
+                if(c.cv.wait_for(lock,std::chrono::milliseconds(delay),[&]{return c.stopped||!c.valid;}))throw;
+            }
+        }
+    }
+    template<class Class,class Interface> hstring selector(Interface& factory,BootstrapStage acquire,BootstrapStage read) {
+        return retry([&]{
+            auto const& f=step(acquire,[&]()->auto const& {return OwnerFactories::get<Class>(factory);});
+            return step(read,[&]{return f.GetDeviceSelector();});
+        },[&]{factory=nullptr;});
+    }
+    auto const& enumeration() {
+        return retry([&]()->auto const& {
+            return step(BootstrapStage::EnumerationFactory,[&]()->auto const& {return factories.info();});
+        },[&]{factories.enumeration=nullptr;});
+    }
+};
 bool start_watchers(dm_context& ctx,OwnerFactories& factories,bool recovery) noexcept {
     auto& c=*ctx.state;uint64_t epoch;
     {
@@ -526,14 +618,29 @@ bool start_watchers(dm_context& ctx,OwnerFactories& factories,bool recovery) noe
     }
     try {
 #ifdef DM_WINDOWS_TEST_ONLY
+        ctx.test_activation={};
         const auto test_start=Clock::now();
 #endif
-        ctx.watchers[0].start(ctx.state,factories,DM_INPUT,epoch);
+        WatchBootstrap bootstrap{ctx,factories};
+        auto input=bootstrap.selector<MidiInPort>(factories.input,BootstrapStage::InputFactory,BootstrapStage::InputSelector);
+        auto output=bootstrap.selector<MidiOutPort>(factories.output,BootstrapStage::OutputFactory,BootstrapStage::OutputSelector);
+        auto const& enumeration=bootstrap.enumeration();
+        {
+            std::lock_guard lock(c.mutex);
+            if(c.stopped||!c.valid)throw local_error(DM_CLOSED,"watcher bootstrap canceled");
+        }
+#ifdef DM_WINDOWS_TEST_ONLY
+        ++ctx.test_activation.watch_starts;
+#endif
+        ctx.watchers[0].start(ctx.state,enumeration,input,DM_INPUT,epoch);
 #ifdef DM_WINDOWS_TEST_ONLY
         ctx.test_input_start_ms=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-test_start).count();
-        if(test_partial_start.exchange(false))throw hresult_error(E_ACCESSDENIED);
+        if(auto failure=test_partial_start.exchange(S_OK);FAILED(failure))throw hresult_error(failure);
 #endif
-        ctx.watchers[1].start(ctx.state,factories,DM_OUTPUT,epoch);
+#ifdef DM_WINDOWS_TEST_ONLY
+        ++ctx.test_activation.watch_starts;
+#endif
+        ctx.watchers[1].start(ctx.state,enumeration,output,DM_OUTPUT,epoch);
     } catch(...){
         std::lock_guard lock(c.mutex);lose(c,caught("activate/start MIDI DeviceWatcher"),DM_BACKEND_FAILURE);
     }
@@ -840,6 +947,9 @@ dm_status DM_CALL create(dm_context** out,dm_error* e) noexcept {
     try{
         if(!pin(*e))return DM_FAILED;
         auto ctx=std::make_unique<dm_context>();
+#ifdef DM_WINDOWS_TEST_ONLY
+        ctx->test_activation_fault=std::exchange(test_next_activation_fault,TestActivationFault{});
+#endif
         ctx->worker=std::thread(owner,std::ref(*ctx));
         auto& c=*ctx->state;
         {
@@ -851,6 +961,7 @@ dm_status DM_CALL create(dm_context** out,dm_error* e) noexcept {
 #ifdef DM_WINDOWS_TEST_ONLY
         // No owner or current-epoch callback can mutate these observations
         // after join/epoch retirement. Record before the context is destroyed.
+        test_failed_activation=ctx->test_activation;
         test_failed_startup={c.cleanup_error,c.worker_finished,
             !ctx->watchers[0].object&&!ctx->watchers[1].object,c.stop_ack[DM_INPUT],
             ctx->test_input_start_ms,ctx->test_start_cleanup_ms};
