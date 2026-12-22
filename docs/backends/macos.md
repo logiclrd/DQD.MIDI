@@ -145,6 +145,15 @@ module teardown are not falsely claimed qualified.
   now waits on authoritative removal and separates main, rapid offline and
   optional metadata runs into fresh processes. No claim of reliable metadata
   discovery yet.
+- [50978762496](https://github.com/logiclrd/DQD.MIDI/actions/runs/50978762496),
+  source `7941d67114a38b90092745f02124717a84af3074`: ARM64 completed
+  ordinary main (382 assertions) and rapid offline/online (27 assertions),
+  including authoritative removals and post-last-context recreation.
+  The metadata fixture printed UNAVAILABLE, not positive discovery. SDK
+  `MIDIUMPCI.h` requires a single-byte manufacturer ID padded with
+  **trailing** zeroes; corrected the fixture and added stage-specific
+  diagnostics. Portable partial-group mask derivation was isolated and
+  tested (466 combined codec/mask assertions locally).
 - Native controlled partial-activation failure (14 assertions) and
   capture-owner/parent/group/ingress policy (24 assertions) passed on both;
   these do not establish actual late callback or provider-side resource release.

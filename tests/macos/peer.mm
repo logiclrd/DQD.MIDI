@@ -116,21 +116,29 @@ int main(){
                 if(op=="metadata"){
                     if(@available(macOS 15.0,*)){
                         MIDI2DeviceManufacturer manufacturer{};
-                        // Non-commercial SysEx manufacturer ID, low byte.
-                        reinterpret_cast<unsigned char*>(&manufacturer)[sizeof(manufacturer)-1]=0x7d;
+                        // SDK MIDIUMPCI.h: one-byte IDs have trailing zeroes.
+                        // 0x7d is the non-commercial SysEx manufacturer ID.
+                        manufacturer.sysExIDByte[0]=0x7d;
                         MIDI2DeviceRevisionLevel revision{};
                         MIDI2DeviceInfo* info=[[MIDI2DeviceInfo alloc] initWithManufacturerID:manufacturer family:1 modelNumber:1 revisionLevel:revision];
+                        if(!info){std::cout<<"UNAVAILABLE MIDI2DeviceInfo initializer returned nil"<<std::endl;continue;}
                         meta=[[MIDIUMPMutableEndpoint alloc] initWithName:@"DQD.B3 metadata" deviceInfo:info
                             productInstanceID:@"DQD-B3-T3" MIDIProtocol:kMIDIProtocol_1_0 destinationCallback:^(const MIDIEventList* list,void*){trace->receive(3,list);}];
+                        if(!meta){std::cout<<"UNAVAILABLE MIDIUMPMutableEndpoint initializer returned nil"<<std::endl;continue;}
                         inputBlock=[[MIDIUMPMutableFunctionBlock alloc] initWithName:@"Remote input" direction:MIDIUMPFunctionBlockDirection(1)
                             firstGroup:3 totalGroupsSpanned:1 maxSysEx8Streams:0 MIDI1Info:MIDIUMPFunctionBlockMIDI1Info(0) UIHint:MIDIUMPFunctionBlockUIHint(0) isEnabled:YES];
                         outputBlock=[[MIDIUMPMutableFunctionBlock alloc] initWithName:@"Remote output" direction:MIDIUMPFunctionBlockDirection(2)
                             firstGroup:5 totalGroupsSpanned:1 maxSysEx8Streams:0 MIDI1Info:MIDIUMPFunctionBlockMIDI1Info(0) UIHint:MIDIUMPFunctionBlockUIHint(0) isEnabled:YES];
                         NSError* error=nil;
                         MIDIUMPMutableEndpoint* endpoint=meta;
-                        if(endpoint&&inputBlock&&outputBlock&&[endpoint registerFunctionBlocks:@[inputBlock,outputBlock] markAsStatic:NO error:&error]&&[endpoint setEnabled:YES error:&error]){
-                            std::cout<<"OK "<<endpoint.MIDISource<<" "<<endpoint.MIDIDestination<<std::endl;
-                        }else std::cout<<"UNAVAILABLE "<<(error.localizedDescription.UTF8String?:"metadata fixture creation failed")<<std::endl;
+                        if(!inputBlock||!outputBlock){std::cout<<"UNAVAILABLE FunctionBlock initializer returned nil (input="<<bool(inputBlock)<<", output="<<bool(outputBlock)<<")"<<std::endl;continue;}
+                        if(![endpoint registerFunctionBlocks:@[inputBlock,outputBlock] markAsStatic:NO error:&error]){
+                            std::cout<<"UNAVAILABLE registerFunctionBlocks "<<(error.localizedDescription.UTF8String?:"no NSError")<<std::endl;continue;
+                        }
+                        if(![endpoint setEnabled:YES error:&error]){
+                            std::cout<<"UNAVAILABLE setEnabled "<<(error.localizedDescription.UTF8String?:"no NSError")<<std::endl;continue;
+                        }
+                        std::cout<<"OK "<<endpoint.MIDISource<<" "<<endpoint.MIDIDestination<<std::endl;
                     }else std::cout<<"UNAVAILABLE metadata API unavailable"<<std::endl;
                     continue;
                 }

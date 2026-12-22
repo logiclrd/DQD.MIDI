@@ -49,4 +49,25 @@ constexpr uint32_t encode(unsigned group,const uint8_t* bytes,unsigned length) n
         (uint32_t(bytes[1])<<8)|(length==3?bytes[2]:0u);
 }
 
+
+// A partial cache supplies explicit positive and negative ranges only. A
+// conflicting/invalid block makes all knowledge for this direction unknown.
+// Device-relative direction: 1 receives, 2 sends, 3 bidirectional.
+struct GroupKnowledge {
+    unsigned supported=0,unsupported=0,covered=0;
+    bool valid=true;
+    void add(unsigned direction,unsigned first,unsigned count,bool enabled,unsigned remote_direction) noexcept {
+        if(!valid)return;
+        if(direction==0||direction>3||first>=16||!count||count>16-first||
+            (remote_direction!=1&&remote_direction!=2)){
+            valid=false;supported=unsupported=covered=0;return;
+        }
+        if(!(direction&remote_direction))return;
+        const unsigned mask=((1u<<count)-1u)<<first;
+        if(covered&mask){valid=false;supported=unsupported=covered=0;return;}
+        covered|=mask;
+        if(enabled)supported|=mask;else unsupported|=mask;
+    }
+};
+
 }

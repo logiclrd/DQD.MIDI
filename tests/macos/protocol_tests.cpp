@@ -77,5 +77,34 @@ int main() {
     check(decode(words,1,16,c)==DecodeResult::Malformed,"invalid group");
     auto retire=[](const uint8_t*,unsigned) noexcept{return false;};
     check(decode(words,std::size(words),0,retire)==DecodeResult::Retired,"capture termination stops parsing");
-    std::printf("B3 portable UMP parser: PASS %u assertions\n",assertions);
+    {
+        GroupKnowledge in{},out{};
+        for(auto* k:{&in,&out}){
+            unsigned dir=k==&in?2u:1u;
+            k->add(1,3,1,true,dir);
+            k->add(2,5,1,true,dir);
+            k->add(3,15,1,false,dir);
+        }
+        check(in.supported==32&&in.unsupported==32768,"remote output, disabled bidirectional");
+        check(out.supported==8&&out.unsupported==32768,"remote input, disabled bidirectional");
+        check((in.covered|out.covered)==(32768|32|8),"uncovered complement unknown");
+        GroupKnowledge empty{},full{},none{};
+        full.add(3,0,16,true,1);none.add(3,0,16,false,2);
+        check(empty.valid&&!empty.covered&&!empty.supported&&!empty.unsupported,"absent information unknown");
+        check(full.supported==65535&&!full.unsupported,"explicit full support");
+        check(none.unsupported==65535&&!none.supported,"explicit known empty support");
+        in.add(2,5,1,false,2);check(!in.valid&&!in.supported&&!in.unsupported,"contradictory overlapping block invalidates knowledge");
+        out.add(1,16,1,true,1);check(!out.valid&&!out.supported&&!out.unsupported,"invalid bounds invalidate partial knowledge");
+        for(unsigned direction:{0,4}){
+            GroupKnowledge invalid{};invalid.add(direction,0,1,true,1);
+            check(!invalid.valid&&!invalid.covered,"invalid direction");
+        }
+        for(unsigned count:{0,2,17}){
+            GroupKnowledge invalid{};invalid.add(3,15,count,true,2);
+            check(!invalid.valid&&!invalid.covered,"invalid span");
+        }
+        GroupKnowledge independent{};independent.add(1,0,1,true,1);independent.add(2,0,1,false,1);
+        check(independent.valid&&independent.supported==1&&!independent.unsupported,"opposite directions may overlap without conflicting");
+    }
+    std::printf("B3 portable UMP parser and partial group masks: PASS %u assertions\n",assertions);
 }

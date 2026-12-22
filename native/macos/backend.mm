@@ -283,23 +283,18 @@ bool metadata(Candidate& p,dm_error& error) noexcept {
             if(!found)return true;
             auto* blocks=found.functionBlocks;
             if(blocks.count>32)return true;
-            unsigned support=0,disabled=0,covered=0;
+            GroupKnowledge knowledge{};
             for(MIDIUMPFunctionBlock* block in blocks){
-                const unsigned direction=unsigned(block.direction),first=unsigned(block.firstGroup),count=unsigned(block.totalGroupsSpanned);
-                if(direction==0||direction>3||first>=16||!count||count>16-first)return true;
                 // Function-block direction is from the endpoint's perspective:
                 // remote output => app input, remote input => app output.
-                if(!(direction&(p.physical.info.direction==DM_INPUT?2u:1u)))continue;
-                unsigned mask=((1u<<count)-1u)<<first;
-                if(covered&mask)return true;
-                covered|=mask;
-                if(block.isEnabled)support|=mask;
-                else disabled|=mask;
+                knowledge.add(unsigned(block.direction),unsigned(block.firstGroup),
+                    unsigned(block.totalGroupsSpanned),block.isEnabled,
+                    p.physical.info.direction==DM_INPUT?2u:1u);
             }
             // The discovered cache may be incomplete; no unsupported
             // complement is inferred merely from a static-block declaration.
-            p.physical.info.supported=support;
-            p.physical.info.unsupported=disabled;
+            p.physical.info.supported=knowledge.supported;
+            p.physical.info.unsupported=knowledge.unsupported;
         } @catch(NSException* exception) {(void)exception;
             error=local_error(DM_HISTORY,"read CoreMIDI UMP endpoint metadata");return false;
         }
