@@ -1,0 +1,185 @@
+// Test-only independent CoreMIDI process. Own virtual endpoints only; never
+// resolve an output by label, use physical hardware, or share product process.
+#include <CoreMIDI/CoreMIDI.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <Foundation/Foundation.h>
+#if __has_include(<CoreMIDI/MIDIUMPMutableEndpoint.h>)
+#import <CoreMIDI/MIDIUMPMutableEndpoint.h>
+#import <CoreMIDI/MIDIUMPMutableFunctionBlock.h>
+#define DM_PEER_METADATA 1
+#endif
+#include <poll.h>
+#include <unistd.h>
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <mutex>
+#include <sstream>
+#include <vector>
+
+namespace {
+struct Record {unsigned sink;uint32_t word;};
+struct Trace {
+    std::mutex mutex;
+    std::array<Record,16384> data{};
+    size_t count=0;
+    bool overflow=false;
+    void receive(unsigned sink,const MIDIEventList* list) noexcept {
+        std::lock_guard lock(mutex);
+        if(!list||list->protocol!=kMIDIProtocol_1_0){overflow=true;return;}
+        auto* packet=&list->packet[0];
+        for(UInt32 i=0;i<list->numPackets;++i){
+            for(UInt32 j=0;j<packet->wordCount;++j){
+                if(count==data.size()){overflow=true;return;}
+                data[count++]={sink,packet->words[j]};
+            }
+            if(i+1<list->numPackets)packet=MIDIEventPacketNext(packet);
+        }
+    }
+    void drain() {
+        std::lock_guard lock(mutex);
+        if(overflow)std::cout<<"ERR trace-overflow"<<std::endl;
+        else {
+            std::cout<<"OK "<<count;
+            for(size_t i=0;i<count;++i)std::cout<<" "<<data[i].sink<<" "<<std::hex<<data[i].word<<std::dec;
+            std::cout<<std::endl;
+        }
+        count=0;overflow=false;
+    }
+};
+// Life extends through process exit independently of native block disposal.
+Trace* const trace=new Trace;
+struct Pair {MIDIEndpointRef source=0,dest=0;SInt32 source_uid=0,dest_uid=0;};
+bool check(OSStatus rc,const char* stage) {
+    if(!rc)return true;
+    std::cout<<"ERR "<<stage<<" "<<rc<<std::endl;
+    return false;
+}
+bool add(MIDIClientRef client,Pair& pair,unsigned idx,bool restore) {
+    if(pair.source||pair.dest){std::cout<<"ERR already-present"<<std::endl;return false;}
+    if(!check(MIDISourceCreateWithProtocol(client,CFSTR("DQD.B3 雪 duplicate"),kMIDIProtocol_1_0,&pair.source),"source-create"))return false;
+    if(!check(MIDIDestinationCreateWithProtocol(client,CFSTR("DQD.B3 雪 duplicate"),kMIDIProtocol_1_0,&pair.dest,
+        ^(const MIDIEventList* list,void*){trace->receive(idx,list);}),"destination-create"))return false;
+    if(restore){
+        if(!check(MIDIObjectSetIntegerProperty(pair.source,kMIDIPropertyUniqueID,pair.source_uid),"source-uid-restore")||
+           !check(MIDIObjectSetIntegerProperty(pair.dest,kMIDIPropertyUniqueID,pair.dest_uid),"dest-uid-restore"))return false;
+    }
+    if(!check(MIDIObjectGetIntegerProperty(pair.source,kMIDIPropertyUniqueID,&pair.source_uid),"source-uid")||
+       !check(MIDIObjectGetIntegerProperty(pair.dest,kMIDIPropertyUniqueID,&pair.dest_uid),"dest-uid"))return false;
+    std::cout<<"OK "<<pair.source<<" "<<pair.dest<<" "<<pair.source_uid<<" "<<pair.dest_uid<<std::endl;return true;
+}
+bool drop(Pair& pair) {
+    if(!pair.source||!pair.dest){std::cout<<"ERR not-present"<<std::endl;return false;}
+    if(!check(MIDIEndpointDispose(pair.source),"dispose-source")||
+       !check(MIDIEndpointDispose(pair.dest),"dispose-destination"))return false;
+    pair.source=pair.dest=0;std::cout<<"OK"<<std::endl;return true;
+}
+bool emit(MIDIEndpointRef source,const std::vector<uint32_t>& words) {
+    if(!source||words.empty()||words.size()>32){std::cout<<"ERR invalid-stimulus"<<std::endl;return false;}
+    alignas(MIDIEventList) unsigned char storage[sizeof(MIDIEventList)]{};
+    auto* list=reinterpret_cast<MIDIEventList*>(storage);
+    auto* tail=MIDIEventListInit(list,kMIDIProtocol_1_0);
+    if(!MIDIEventListAdd(list,sizeof storage,tail,0,words.size(),words.data())){
+        std::cout<<"ERR build-event-list"<<std::endl;return false;
+    }
+    return check(MIDIReceivedEventList(source,list),"emit");
+}
+}
+int main(){
+    @autoreleasepool {
+        MIDIClientRef client=0;
+        if(!check(MIDIClientCreateWithBlock(CFSTR("DQD B3 independent fixture"),&client,nullptr),"client-create"))return 1;
+        std::array<Pair,4> pairs{};
+#ifdef DM_PEER_METADATA
+        // ARC owns these test-only mutable objects; actions always on main.
+        MIDIUMPMutableEndpoint* meta=nil;
+        MIDIUMPMutableFunctionBlock* inputBlock=nil;
+        MIDIUMPMutableFunctionBlock* outputBlock=nil;
+#endif
+        std::cout<<"READY"<<std::endl;
+        for(;;){
+            // Only the fixture pumps its own main loop; production consumer
+            // main thread never does. Polling here is test-control IPC.
+            (void)CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.001,false);
+            pollfd fd{STDIN_FILENO,POLLIN,0};
+            auto rc=poll(&fd,1,20);
+            if(rc<0)return 1;
+            if(!rc)continue;
+            std::string line;
+            if(!std::getline(std::cin,line))break;
+            @autoreleasepool {
+                std::istringstream command(line);std::string op;command>>op;
+                if(op=="quit")break;
+                if(op=="recv"){trace->drain();continue;}
+#ifdef DM_PEER_METADATA
+                if(op=="metadata"){
+                    if(@available(macOS 15.0,*)){
+                        MIDI2DeviceManufacturer manufacturer{};
+                        // Non-commercial SysEx manufacturer ID, low byte.
+                        reinterpret_cast<unsigned char*>(&manufacturer)[sizeof(manufacturer)-1]=0x7d;
+                        MIDI2DeviceRevisionLevel revision{};
+                        MIDI2DeviceInfo* info=[[MIDI2DeviceInfo alloc] initWithManufacturerID:manufacturer family:1 modelNumber:1 revisionLevel:revision];
+                        meta=[[MIDIUMPMutableEndpoint alloc] initWithName:@"DQD.B3 metadata" deviceInfo:info
+                            productInstanceID:@"DQD-B3-T3" MIDIProtocol:kMIDIProtocol_1_0 destinationCallback:^(const MIDIEventList* list,void*){trace->receive(3,list);}];
+                        inputBlock=[[MIDIUMPMutableFunctionBlock alloc] initWithName:@"Remote input" direction:MIDIUMPFunctionBlockDirection(1)
+                            firstGroup:3 totalGroupsSpanned:1 maxSysEx8Streams:0 MIDI1Info:MIDIUMPFunctionBlockMIDI1Info(0) UIHint:MIDIUMPFunctionBlockUIHint(0) isEnabled:YES];
+                        outputBlock=[[MIDIUMPMutableFunctionBlock alloc] initWithName:@"Remote output" direction:MIDIUMPFunctionBlockDirection(2)
+                            firstGroup:5 totalGroupsSpanned:1 maxSysEx8Streams:0 MIDI1Info:MIDIUMPFunctionBlockMIDI1Info(0) UIHint:MIDIUMPFunctionBlockUIHint(0) isEnabled:YES];
+                        NSError* error=nil;
+                        if(meta&&inputBlock&&outputBlock&&[meta registerFunctionBlocks:@[inputBlock,outputBlock] markAsStatic:NO error:&error]&&[meta setEnabled:YES error:&error]){
+                            std::cout<<"OK "<<meta.MIDISource<<" "<<meta.MIDIDestination<<std::endl;
+                        }else std::cout<<"UNAVAILABLE "<<(error.localizedDescription.UTF8String?:"metadata fixture creation failed")<<std::endl;
+                    }else std::cout<<"UNAVAILABLE metadata API unavailable"<<std::endl;
+                    continue;
+                }
+                if(op=="disable-meta"||op=="enable-meta"||op=="drop-meta"){
+                    if(@available(macOS 15.0,*)){
+                        NSError* error=nil;
+                        const bool ok=op=="drop-meta"?[meta setEnabled:NO error:&error]:
+                            [inputBlock setEnabled:op=="enable-meta" error:&error];
+                        if(ok)std::cout<<"OK"<<std::endl;
+                        else std::cout<<"ERR metadata change "<<(error.localizedDescription.UTF8String?:"failed")<<std::endl;
+                    }else std::cout<<"ERR metadata unavailable"<<std::endl;
+                    continue;
+                }
+#endif
+                unsigned idx=0;command>>idx;
+                if(idx>=pairs.size()){std::cout<<"ERR index"<<std::endl;continue;}
+                auto& pair=pairs[idx];
+                if(op=="add"){(void)add(client,pair,idx,false);continue;}
+                if(op=="restore"){(void)add(client,pair,idx,true);continue;}
+                if(op=="drop"){(void)drop(pair);continue;}
+                if(op=="rename"){
+                    if(check(MIDIObjectSetStringProperty(pair.source,kMIDIPropertyName,CFSTR("DQD.B3 更新")),"rename"))std::cout<<"OK"<<std::endl;
+                    continue;
+                }
+                if(op=="offline"||op=="online"){
+                    if(check(MIDIObjectSetIntegerProperty(pair.source,kMIDIPropertyOffline,op=="offline"?1:0),"offline"))std::cout<<"OK"<<std::endl;
+                    continue;
+                }
+                if(op=="emit"||op=="burst"){
+                    unsigned repeat=1;if(op=="burst")command>>repeat;
+                    std::vector<uint32_t> words;uint32_t value=0;
+                    while(command>>std::hex>>value)words.push_back(value);
+                    bool ok=repeat<=4096;
+                    for(unsigned i=0;i<repeat&&ok;++i)ok=emit(pair.source,words);
+                    if(ok)std::cout<<"OK"<<std::endl;
+                    continue;
+                }
+                std::cout<<"ERR command"<<std::endl;
+            }
+        }
+#ifdef DM_PEER_METADATA
+        if(@available(macOS 15.0,*)){
+            if(meta){NSError* error=nil;(void)[meta setEnabled:NO error:&error];}
+        }
+#endif
+        for(auto& pair:pairs){
+            if(pair.source&&!check(MIDIEndpointDispose(pair.source),"final-source-dispose"))return 1;
+            if(pair.dest&&!check(MIDIEndpointDispose(pair.dest),"final-dest-dispose"))return 1;
+        }
+        // No last-client disposal/recreation experiment. Process exit.
+        return 0;
+    }
+}

@@ -1,0 +1,209 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using DQD.MIDI;
+
+internal static class Program
+{
+    private static readonly TimeSpan Timeout=TimeSpan.FromSeconds(10);
+    private static int assertions;
+    private static void Check(bool condition,string description)
+    {
+        Interlocked.Increment(ref assertions);
+        if(!condition)throw new Exception("Assertion failed: "+description);
+    }
+    private static void Until(Func<bool> condition,string description)
+    {
+        var limit=Stopwatch.StartNew();
+        while(!condition()){
+            if(limit.Elapsed>Timeout)throw new TimeoutException(description);
+            Thread.Sleep(1);
+        }
+    }
+    private static T Throws<T>(Action action) where T:Exception
+    {
+        try{action();}catch(T e){Check(true,typeof(T).Name);return e;}
+        throw new Exception("Expected "+typeof(T).Name);
+    }
+    private static MidiContext Context()
+    {
+        var availability=MidiContext.TryCreate();
+        return availability.Context??throw new Exception($"Native context unavailable: {availability.Error?.Failure} {availability.Error?.Diagnostic}");
+    }
+    private sealed class Peer:IDisposable
+    {
+        private readonly Process process;
+        public Peer(string path)
+        {
+            process=Process.Start(new ProcessStartInfo(path){RedirectStandardInput=true,RedirectStandardOutput=true,UseShellExecute=false})
+                ??throw new Exception("Unable to start independent MIDI peer.");
+            Check(Read()=="READY","independent peer ready");
+        }
+        private string Read()=>process.StandardOutput.ReadLineAsync().WaitAsync(Timeout).GetAwaiter().GetResult()
+            ??throw new Exception("Peer exited without a reply.");
+        public string[] Command(string command,bool allowUnavailable=false)
+        {
+            process.StandardInput.WriteLine(command);process.StandardInput.Flush();
+            var result=Read();Console.WriteLine($"PEER {command.Split(' ')[0]} {result[..Math.Min(200,result.Length)]}");
+            if(allowUnavailable&&result.StartsWith("UNAVAILABLE",StringComparison.Ordinal))return result.Split(' ');
+            Check(result=="OK"||result.StartsWith("OK ",StringComparison.Ordinal),"native fixture status: "+result);
+            return result.Split(' ');
+        }
+        public (uint Source,uint Dest,int SourceUid,int DestUid) Add(int slot,bool restore=false)
+        {
+            var p=Command($"{(restore?"restore":"add")} {slot}");
+            return (uint.Parse(p[1]),uint.Parse(p[2]),int.Parse(p[3]),int.Parse(p[4]));
+        }
+        public void Emit(int slot,params uint[] words)=>Command($"emit {slot} "+string.Join(" ",words.Select(x=>x.ToString("X8"))));
+        public List<(int Sink,uint Word)> Drain()
+        {
+            var p=Command("recv");int count=int.Parse(p[1]);Check(p.Length==2+2*count,"complete peer oracle trace");
+            var result=new List<(int,uint)>();
+            for(int i=0;i<count;++i)result.Add((int.Parse(p[2+2*i]),uint.Parse(p[3+2*i],NumberStyles.HexNumber)));
+            return result;
+        }
+        public void Dispose()
+        {
+            if(!process.HasExited){
+                process.StandardInput.WriteLine("quit");process.StandardInput.Flush();
+                if(!process.WaitForExit((int)Timeout.TotalMilliseconds)){process.Kill();process.WaitForExit();throw new TimeoutException("Peer cleanup");}
+            }
+            Check(process.ExitCode==0,"independent peer exited cleanly");process.Dispose();
+        }
+    }
+    private static MidiEndpoint? Find(MidiContext context,MidiDirection direction,uint exactRef)
+    {
+        var inventory=context.GetInventory();
+        if(!inventory.IsAuthoritative)return null;
+        var prefix=$"CoreMIDI {(direction==MidiDirection.Input?"source":"destination")} ref={exactRef} ";
+        return inventory.Endpoints.SingleOrDefault(e=>e.Direction==direction&&e.Detail.StartsWith(prefix,StringComparison.Ordinal));
+    }
+    private static MidiEndpoint Get(MidiContext c,MidiDirection direction,uint exactRef)
+    {
+        MidiEndpoint? result=null;
+        Until(()=>(result=Find(c,direction,exactRef))!=null,$"exact fixture {direction}/{exactRef}, inventory={c.GetInventory().Diagnostic}");
+        return result!;
+    }
+    private static MidiReception Read(MidiConnection r)
+    {
+        MidiReception? message=null;
+        Until(()=>{message=r.TryRead();return message!=null||r.Terminal!=null;},"native reception");
+        return message??throw new Exception("Route retired: "+r.Terminal);
+    }
+    private static uint Word(int group,byte[] b)=>0x20000000u|((uint)group<<24)|((uint)b[0]<<16)|((uint)b[1]<<8)|(b.Length==3?b[2]:0u);
+    private static void DrainChanges(MidiContext c){while(c.TryReadChange()!=null){}}
+    private static void MainSuite(Peer peer)
+    {
+        using var c=Context();using var independent=Context();
+        Check(c.GetInventory().IsAuthoritative&&independent.GetInventory().IsAuthoritative,"initial authoritative inventories");
+        var a=peer.Add(0);
+        var source=Get(c,MidiDirection.Input,a.Source);var dest=Get(c,MidiDirection.Output,a.Dest);
+        var b=peer.Add(1);var otherSource=Get(c,MidiDirection.Input,b.Source);var otherDest=Get(c,MidiDirection.Output,b.Dest);
+        Check(source.Name==otherSource.Name&&source.Detail!=otherSource.Detail&&!source.SamePresenceAs(otherSource),"duplicate Unicode names, distinct refs");
+        Check(!Get(independent,MidiDirection.Input,a.Source).SamePresenceAs(source),"independent context identity");
+        Throws<ArgumentException>(()=>independent.OpenInput(source));
+        Check(source.AddressableGroups==65535&&source.GetGroupSupport(3)==GroupSupport.Unknown,"plain protocol-1 group capability unknown");
+        DrainChanges(c);
+        using var g0=c.OpenInput(source,0);using var g3=c.OpenInput(source,3);using var g15=c.OpenInput(source,15);
+        using var duplicate=independent.OpenInput(Get(independent,MidiDirection.Input,a.Source),3);
+        using var alternate=c.OpenInput(otherSource,3);
+        using var o0=c.OpenOutput(dest,0);using var o3=c.OpenOutput(dest,3);using var o15=c.OpenOutput(dest,15);
+        byte[][] messages=[[0x80,0,127],[0x9f,127,0],[0xa0,12,64],[0xbf,127,0],[0xc0,0],[0xcf,127],[0xd0,127],[0xef,1,64],[0xe0,127,127],[0x90,60,1],[0x90,60,1]];
+        var before=Stopwatch.GetTimestamp();
+        peer.Emit(0,messages.Select(b=>Word(3,b)).ToArray());
+        ulong sequence=0;
+        foreach(var bytes in messages){
+            var received=Read(g3);var copy=Read(duplicate);
+            Check(received.Message==MidiMessage.FromBytes(bytes)&&copy.Message==received.Message,"exact input bytes");
+            Check(received.Sequence==++sequence&&received.Group==3&&received.Generation==g3.Generation,"group, sequence, generation");
+            Check(received.Timestamp>=before&&received.Timestamp<=Stopwatch.GetTimestamp(),"native ingress Stopwatch bounds");
+        }
+        peer.Emit(0,Word(0,messages[0]),Word(15,messages[1]));
+        Check(Read(g0).Message==MidiMessage.FromBytes(messages[0])&&Read(g15).Message==MidiMessage.FromBytes(messages[1]),"distinct nonzero/zero groups");
+        Check(g3.TryRead()==null&&alternate.TryRead()==null,"foreign source/group not merged");
+        foreach(var message in messages){
+            var m=MidiMessage.FromBytes(message);o0.Send(m);o3.Send(m);o15.Send(m);
+        }
+        var sent=new List<(int Sink,uint Word)>();
+        Until(()=>{sent.AddRange(peer.Drain());return sent.Count>=messages.Length*3;},"independent sink trace");
+        var expected=messages.SelectMany(m=>new[]{(0,Word(0,m)),(0,Word(3,m)),(0,Word(15,m))}).ToArray();
+        Check(sent.SequenceEqual(expected),"actual exact send words and sink selection");
+        Check(peer.Drain().Count==0,"no unsolicited traffic");
+        Console.WriteLine("B3-T4/T5: actual native group 0/3/15 input and output values/timing");
+        peer.Command("rename 0");
+        MidiEndpoint? renamed=null;
+        Until(()=>{renamed=Find(c,MidiDirection.Input,a.Source);return renamed?.Name.Contains("更新",StringComparison.Ordinal)==true;},"actual Unicode rename");
+        Check(renamed!.SamePresenceAs(source)&&g3.Terminal==null,"metadata-only continuity");
+        peer.Command("drop 0");
+        Until(()=>g3.Terminal!=null&&o3.Terminal!=null,"remove retires active input/output without managed topology drain");
+        Check(g3.Terminal?.Reason==TerminalReason.EndpointLost&&o3.Terminal?.Reason==TerminalReason.EndpointLost,"exact removal terminal cause");
+        Check(g3.TryRead()==null&&alternate.Terminal==null,"retired queue suppressed, unrelated source survives");
+        Throws<MidiTransportException>(()=>o3.Send(new(0xc0,1)));
+        Check(Throws<MidiTransportException>(()=>c.OpenInput(source,3)).Failure==MidiFailure.Stale,"stale selection rejected");
+        var replacement=peer.Add(0,true);
+        Check(replacement.SourceUid==a.SourceUid&&replacement.DestUid==a.DestUid,"same UID fixture restoration");
+        var fresh=Get(c,MidiDirection.Input,replacement.Source);
+        Check(!fresh.SamePresenceAs(source),"replacement fresh observation");
+        if(replacement.Source==a.Source||replacement.Dest==a.Dest)
+            Console.WriteLine("OBSERVED actual ref reuse; inspect native retarget characterization separately");
+        DrainChanges(c);DrainChanges(independent);
+        for(int i=0;i<100;++i){
+            using var input=c.OpenInput(fresh,3);
+            using var output=c.OpenOutput(Get(c,MidiDirection.Output,replacement.Dest),3);
+            peer.Emit(0,Word(3,messages[3]));
+            Check(Read(input).Message==MidiMessage.FromBytes(messages[3]),"cycle input");
+            output.Send(new(0xc0,(byte)(i%128)));
+            input.Dispose();Check(input.TryRead()==null&&input.Terminal?.Reason==TerminalReason.Closed,"cycle retired data");
+            output.Dispose();
+        }
+        Console.WriteLine("B3-T7: 100 actual close/reopen cycles, 200 opens");
+        using var overloaded=c.OpenInput(fresh,3);
+        var burst=string.Join(" ",Enumerable.Repeat(Word(3,messages[0]).ToString("X8"),32));
+        peer.Command("burst 0 48 "+burst);
+        Until(()=>overloaded.Terminal!=null,"actual capture overload");
+        Check(overloaded.Terminal?.Reason==TerminalReason.Overload&&overloaded.TryRead()==null&&alternate.Terminal==null,"overload isolation and terminal");
+        peer.Command("drop 0");peer.Command("drop 1");
+        Console.WriteLine("B3-T6/T8: removal/replacement, actual capture overload");
+        _=otherDest;
+    }
+    private static void MetadataSuite(Peer peer)
+    {
+        using var c=Context();
+        var result=peer.Command("metadata",allowUnavailable:true);
+        if(result[0]=="UNAVAILABLE"){
+            Console.WriteLine("B3-T3 actual mutable fixture UNAVAILABLE; declaration/unknown capability is not positive metadata qualification.");return;
+        }
+        uint source=uint.Parse(result[1]),dest=uint.Parse(result[2]);
+        MidiEndpoint? input=null,output=null;
+        Until(()=>{
+            input=Find(c,MidiDirection.Input,source);output=Find(c,MidiDirection.Output,dest);
+            return input?.GetGroupSupport(5)==GroupSupport.Supported&&output?.GetGroupSupport(3)==GroupSupport.Supported;
+        },"real directional UMP function blocks");
+        Check(input!.GetGroupSupport(3)==GroupSupport.Unknown&&output!.GetGroupSupport(5)==GroupSupport.Unknown,"no invented opposite-direction knowledge");
+        using var route=c.OpenOutput(output!,3);
+        peer.Command("disable-meta");
+        Until(()=>route.Terminal!=null&&Find(c,MidiDirection.Output,dest)?.GetGroupSupport(3)==GroupSupport.Unsupported,"metadata disable ingress");
+        Check(route.Terminal?.Reason==TerminalReason.GroupLost,"group loss terminal");
+        var disabled=Get(c,MidiDirection.Output,dest);
+        Throws<MidiTransportException>(()=>c.OpenOutput(disabled,3));
+        peer.Command("enable-meta");
+        Until(()=>Find(c,MidiDirection.Output,dest)?.GetGroupSupport(3)==GroupSupport.Supported,"metadata reenable");
+        Throws<MidiTransportException>(()=>c.OpenOutput(output!,3));
+        using var recovered=c.OpenOutput(Get(c,MidiDirection.Output,dest),3);
+        peer.Command("drop-meta");
+        Console.WriteLine("B3-T3: actual directional discovered metadata and disable/restore");
+    }
+    public static int Main(string[] args)
+    {
+        Console.WriteLine($"OS={RuntimeInformation.OSDescription}; process={RuntimeInformation.ProcessArchitecture}; runtime={RuntimeInformation.FrameworkDescription}; Stopwatch={Stopwatch.Frequency}");
+        Check(!MidiContext.TryCreate().IsAvailable&&MidiContext.TryCreate().Error?.Failure==MidiFailure.ProcessInitializationRequired,"ordinary factory prerequisite");
+        var preparation=Enumerable.Range(0,8).Select(_=>Task.Run(MidiContext.TryInitializeProcess)).ToArray();
+        Task.WaitAll(preparation,Timeout);
+        foreach(var p in preparation)Check(p.Result.IsInitialized,$"prepare: {p.Result.Error?.Diagnostic}");
+        Check(MidiContext.TryInitializeProcess().IsInitialized,"repeat preparation");
+        using(var peer=new Peer(args[0])){MainSuite(peer);MetadataSuite(peer);}
+        using(var last=Context())Check(last.GetInventory().IsAuthoritative,"context recreation after peer/context exit");
+        Console.WriteLine($"B3 production public consumer: {assertions} assertions");
+        return 0;
+    }
+}

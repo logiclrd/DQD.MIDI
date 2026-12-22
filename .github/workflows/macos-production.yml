@@ -15,6 +15,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x' 
       - name: Record native environment and metadata API declarations
         run: |
           sw_vers
@@ -39,3 +42,12 @@ jobs:
           test "$exports" = "_dqd_midi_get_api"
       - name: Run native production ABI, anchor and portable protocol qualification
         run: ctest --test-dir build-macos -C Release --output-on-failure -V
+      - name: Ordinary .NET consumer and independent native peer
+        run: |
+          dotnet --info
+          dotnet build tests/macos/MacConsumer.csproj -c Release -o build-macos/consumer
+          cp build-macos/libDQD.MIDI.Native.dylib build-macos/consumer/
+          python3 - <<'PY'
+          import subprocess
+          subprocess.run(["dotnet", "build-macos/consumer/MacConsumer.dll", "build-macos/macos_peer"], check=True, timeout=360)
+          PY
