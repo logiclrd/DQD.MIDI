@@ -94,7 +94,12 @@ internal static class Program
     }
     private static void Removed(MidiContext c,uint source,uint destination)
     {
-        try{Until(()=>c.GetInventory().IsAuthoritative&&Find(c,MidiDirection.Input,source)==null&&Find(c,MidiDirection.Output,destination)==null,"authoritative source/destination removal");}
+        try{Until(()=>{
+            var snapshot=c.GetInventory();
+            return snapshot.IsAuthoritative&&!snapshot.Endpoints.Any(e=>
+                e.Direction==MidiDirection.Input&&e.Detail.StartsWith($"CoreMIDI source ref={source} ",StringComparison.Ordinal)||
+                e.Direction==MidiDirection.Output&&e.Detail.StartsWith($"CoreMIDI destination ref={destination} ",StringComparison.Ordinal));
+        },"authoritative source/destination removal");}
         catch(TimeoutException){
             var inventory=c.GetInventory();
             Console.WriteLine($"REMOVAL TIMEOUT source={source} destination={destination} authoritative={inventory.IsAuthoritative} revision={inventory.Revision} diagnostic={inventory.Diagnostic}");
@@ -220,6 +225,20 @@ internal static class Program
         peer.Command("drop 1");Removed(c,b.Source,b.Dest);
         Console.WriteLine("B3-T2/T6: actual rapid virtual endpoint offline/online without managed topology drain");
     }
+    private static void HistorySuite(Peer peer)
+    {
+        for(int cycle=0;cycle<12;cycle++){
+            using var a=Context();using var b=Context();
+            var pair=peer.Add(0);
+            using var input=a.OpenInput(Get(a,MidiDirection.Input,pair.Source),3);
+            using var output=b.OpenOutput(Get(b,MidiDirection.Output,pair.Dest),3);
+            _=Get(a,MidiDirection.Output,pair.Dest);_=Get(b,MidiDirection.Input,pair.Source);
+            peer.Command("drop 0");
+            Removed(a,pair.Source,pair.Dest);Removed(b,pair.Source,pair.Dest);
+            Check(input.Terminal?.Reason==TerminalReason.EndpointLost&&output.Terminal?.Reason==TerminalReason.EndpointLost,$"history cycle {cycle}");
+            Console.WriteLine($"history cycle {cycle+1}/12 exact authoritative removal");
+        }
+    }
     private static void MetadataSuite(Peer peer)
     {
         using var c=Context();
@@ -238,9 +257,14 @@ internal static class Program
         },"real directional UMP function blocks");
         Check(input!.GetGroupSupport(3)==GroupSupport.Unknown&&output!.GetGroupSupport(5)==GroupSupport.Unknown,"no invented opposite-direction knowledge");
         using var route=c.OpenOutput(output!,3);
+        var other=peer.Add(0);
+        using var unrelated=c.OpenOutput(Get(c,MidiDirection.Output,other.Dest),3);
+        DrainChanges(c);
         peer.Command("disable-meta");
         Until(()=>route.Terminal!=null&&Find(c,MidiDirection.Output,dest)?.GetGroupSupport(3)==GroupSupport.Unsupported,"metadata disable ingress");
-        Check(route.Terminal?.Reason==TerminalReason.GroupLost,"group loss terminal");
+        Check(route.Terminal?.Reason==TerminalReason.GroupLost,"group loss terminal before topology drain");
+        Throws<MidiTransportException>(()=>route.Send(new(0xc0,42)));
+        Check(unrelated.Terminal==null,"unrelated endpoint survives group loss");
         var disabled=Get(c,MidiDirection.Output,dest);
         Throws<MidiTransportException>(()=>c.OpenOutput(disabled,3));
         peer.Command("enable-meta");
@@ -249,6 +273,8 @@ internal static class Program
         using var recovered=c.OpenOutput(Get(c,MidiDirection.Output,dest),3);
         peer.Command("drop-meta");
         Removed(c,source,dest);
+        Check(unrelated.Terminal==null,"unrelated endpoint survives metadata removal");
+        peer.Command("drop 0");Removed(c,other.Source,other.Dest);
         Console.WriteLine("B3-T3: actual directional discovered metadata and disable/restore");
     }
     // Test host only: serve the actual native main loop, never pump inside
@@ -340,6 +366,7 @@ internal static class Program
                         case "main":MainSuite(peer);break;
                         case "offline":OfflineSuite(peer);break;
                         case "metadata":MetadataSuite(peer);break;
+                        case "history":HistorySuite(peer);break;
                         default:throw new ArgumentException("Unknown test mode.");
                     }
                 }

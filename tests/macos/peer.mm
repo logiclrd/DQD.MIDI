@@ -115,6 +115,7 @@ int main(){
                 if(op=="recv"){trace->drain();continue;}
 #ifdef DM_PEER_METADATA
                 if(op=="metadata"){
+                    if(!pthread_main_np())return 2;
                     if(@available(macOS 15.0,*)){
                         MIDI2DeviceManufacturer manufacturer{};
                         // SDK MIDIUMPCI.h: one-byte IDs have trailing zeroes.
@@ -163,6 +164,7 @@ int main(){
                     continue;
                 }
                 if(op=="disable-meta"||op=="enable-meta"||op=="drop-meta"){
+                    if(!pthread_main_np())return 2;
                     if(@available(macOS 15.0,*)){
                         NSError* error=nil;
                         MIDIUMPMutableEndpoint* endpoint=meta;

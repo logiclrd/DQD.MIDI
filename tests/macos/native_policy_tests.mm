@@ -96,6 +96,53 @@ int main() {
     ingress({NoticeKind::Setup});
     CHECK(reconcile_using(m,false,&e,read_inventory)==DM_OK&&m.valid);
     CHECK(observed(m,11,DM_INPUT)->info.presence!=ref_before.presence&&route(m,route_before)->terminal.reason==DM_ROUTE_LOST);
+    // Plain main-thread mirror publication and fencing, with an independent
+    // context/worker model. No Objective-C manager or real refs are involved.
+    auto* registry_state=registry();CHECK(registry_state);
+    Metadata supported{};
+    CHECK(meta_insert(supported,{11,DM_INPUT,1u<<3,0}));
+    CHECK(!meta_insert(supported,{11,DM_INPUT,1u<<3,0}));
+    {
+        std::lock_guard guard(registry_state->mutex);
+        apply_metadata(*registry_state,supported,11,0,false,true);
+    }
+    snapshot[0].physical.info.supported=1u<<3;
+    CHECK(reconcile_using(m,false,&e,read_inventory)==DM_OK);
+    auto known=observed(m,11,DM_INPUT)->info;
+    auto known_route=published(m,observed(m,11,DM_INPUT),3);
+    auto unaffected_route=published(m,observed(m,12,DM_INPUT),3);
+    Metadata disabled{};
+    CHECK(meta_insert(disabled,{11,DM_INPUT,0,1u<<3}));
+    {
+        std::lock_guard guard(registry_state->mutex);
+        apply_metadata(*registry_state,disabled,11,0,false,false);
+    }
+    CHECK(route(m,known_route)->terminal.reason==DM_GROUP_LOST);
+    CHECK(!route(m,unaffected_route)->terminal.reason);
+    CHECK(!observed(m,11,DM_INPUT)->info.selection[3]);
+    CHECK(observed(m,11,DM_INPUT)->info.unsupported==1u<<3);
+    CHECK(reserve(m,known.presence,known.selection[3],DM_INPUT,3,&rejected)==DM_STALE);
+    {
+        std::lock_guard guard(registry_state->mutex);
+        apply_metadata(*registry_state,supported,11,0,false,false);
+    }
+    CHECK(reconcile_using(m,false,&e,read_inventory)==DM_OK);
+    CHECK(observed(m,11,DM_INPUT)->info.selection[3]!=known.selection[3]);
+    CHECK(route(m,known_route)->terminal.reason==DM_GROUP_LOST&&!route(m,unaffected_route)->terminal.reason);
+    auto restored=published(m,observed(m,11,DM_INPUT),3);
+    {
+        std::lock_guard guard(registry_state->mutex);
+        apply_metadata(*registry_state,Metadata{},0,0,false,false);
+    }
+    CHECK(!registry_state->metadata_valid&&!m.valid&&m.invalidation);
+    CHECK(route(m,restored)->terminal.reason==DM_HISTORY_LOST&&route(m,unaffected_route)->terminal.reason==DM_HISTORY_LOST);
+    {
+        std::lock_guard guard(registry_state->mutex);
+        apply_metadata(*registry_state,supported,11,0,false,true);
+    }
+    CHECK(registry_state->metadata_valid&&!m.valid);
+    CHECK(reconcile_using(m,true,&e,read_inventory)==DM_OK&&m.valid);
+    CHECK(observed(m,11,DM_INPUT)->info.presence!=known.presence);
     unregister_context(model);
     std::printf("B3 controlled native policy/capture owner PASS: %u assertions; no native MIDI traffic or late-provider occurrence claimed\n",assertions);
 }

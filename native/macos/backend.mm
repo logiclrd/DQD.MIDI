@@ -557,24 +557,26 @@ dm_status reconcile_using(Core& c,bool explicit_refresh,dm_error* e,Scan&& read_
             auto journal=c.notices;
             Notice note{};
             while(journal.pop(note)){setup|=note.kind==NoticeKind::Setup;detail|=detailed(note.kind);}
-            bool unexplained=setup&&!detail;
+            const char* unexplained=setup&&!detail?"CoreMIDI setup-only notification batch":nullptr;
+            auto explain=[&](const char* reason){if(!unexplained)unexplained=reason;};
             // Check observed identities against the detailed ingress effects.
             for(auto& o:c.observed)if(o.key){
                 const auto* old=find(c.inventory,o.key,o.info.direction);
                 const auto* newer=find(next,o.key,o.info.direction);
-                if(!newer||!old||old->entity!=newer->entity||old->device!=newer->device)unexplained=true;
+                if(!newer||!old||old->entity!=newer->entity||old->device!=newer->device)
+                    explain("CoreMIDI disappearance or parent change without matching lifecycle notice");
                 else if(old->physical.info.supported!=newer->physical.info.supported||
                         old->physical.info.unsupported!=newer->physical.info.unsupported){
                     bool explained=false;journal=c.notices;
                     while(journal.pop(note))if(note.kind==NoticeKind::Group&&affects(note,*newer))explained=true;
-                    if(!explained)unexplained=true;
+                    if(!explained)explain("CoreMIDI group masks changed without matching metadata notice");
                 }
             }
             for(const auto& p:next)if(p.physical.key&&!observed(c,p.physical.key,p.physical.info.direction)){
                 bool explained=false;
                 journal=c.notices;
                 while(journal.pop(note))if(detailed(note.kind)&&affects(note,p))explained=true;
-                if(!explained)unexplained=true;
+                if(!explained)explain("CoreMIDI appearance without matching lifecycle notice");
             }
             // A short-lived Added ref that disappeared before the scan cannot
             // be given a trustworthy eligible observation from final state.
@@ -583,10 +585,11 @@ dm_status reconcile_using(Core& c,bool explicit_refresh,dm_error* e,Scan&& read_
                 bool present=false;
                 for(const auto& p:next)if(p.physical.key==note.object)present=true;
                 auto later=journal;Notice remove{};
-                while(later.pop(remove))if(remove.kind==NoticeKind::Removed&&remove.object==note.object&&!present)unexplained=true;
+                while(later.pop(remove))if(remove.kind==NoticeKind::Removed&&remove.object==note.object&&!present)
+                    explain("CoreMIDI transient Add/Remove before reconciliation");
             }
             if(unexplained){
-                invalidate(c,DM_HISTORY_LOST,local_error(DM_HISTORY,"Unexplained CoreMIDI setup or transient endpoint history"));
+                invalidate(c,DM_HISTORY_LOST,local_error(DM_HISTORY,unexplained));
                 c.dirty=false;c.notices.clear();*e=c.history_error;return DM_HISTORY;
             }
         }
