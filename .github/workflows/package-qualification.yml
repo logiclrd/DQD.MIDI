@@ -1,7 +1,7 @@
 name: Production package and independent consumers
 on:
   pull_request:
-    paths: ['src/**', 'native/**', 'tests/**', 'tools/**', 'build/**', 'README.md', 'LICENSE.md', 'Directory.Build.props', '.github/workflows/package-qualification.yml']
+    paths: ['src/**', 'native/**', 'tests/**', 'tools/**', 'build/**', 'README.md', 'docs/nuget/README.md', 'LICENSE.md', 'Directory.Build.props', '.github/workflows/package-qualification.yml']
   workflow_dispatch:
     inputs:
       release_tag:

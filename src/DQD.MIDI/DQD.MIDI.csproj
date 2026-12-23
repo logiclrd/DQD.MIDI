@@ -29,7 +29,8 @@
   
   <ItemGroup>
     <InternalsVisibleTo Include="DQD.MIDI.Tests" />
-    <None Include="../../README.md" Pack="true" PackagePath="/" />
+    <!-- Include the consumer README, not the repository development README. -->
+    <None Include="../../docs/nuget/README.md" Pack="true" PackagePath="/" />
     <None Include="../../LICENSE.md" Pack="true" PackagePath="/" />
     <!-- NuGet appends the glob's RecursiveDir and file name to this directory. -->
     <None Include="$(DqdAssetRoot)/runtimes/**/*" Condition="'$(DqdAssetRoot)' != ''"

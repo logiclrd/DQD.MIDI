@@ -1,8 +1,9 @@
 # Production staging, package qualification and manual release
 
 This is the release-candidate pipeline, not release authorization. The package
-contains exactly `lib/net10.0/DQD.MIDI.dll`, README and MIT license, NuGet
-metadata, and the following production native files:
+contains exactly `lib/net10.0/DQD.MIDI.dll`, the consumer README
+(`docs/nuget/README.md` packed at root as `README.md`), the MIT license,
+NuGet metadata, and the following production native files:
 
 | RID | Asset |
 |---|---|

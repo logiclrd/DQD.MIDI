@@ -21,6 +21,10 @@ RIDS = {f"{os_name}-{arch}": filename for os_name, filename in (
     ("win", "DQD.MIDI.Native.dll"), ("linux", "libDQD.MIDI.Native.so"),
     ("osx", "libDQD.MIDI.Native.dylib")) for arch in ("x64", "arm64")}
 SYMBOL = "dqd_midi_get_api"
+PACKAGE_DOCUMENTS = {
+    "README.md": ROOT / "docs/nuget/README.md",
+    "LICENSE.md": ROOT / "LICENSE.md",
+}
 
 
 def require(condition, message):
@@ -241,6 +245,11 @@ def verify_nuspec(meta, version, sha):
     require(not meta.findall(".//{*}dependency"), "Unexpected managed dependencies")
 
 
+def verify_embedded_documents(archive):
+    for name, source in PACKAGE_DOCUMENTS.items():
+        require(archive.read(name) == source.read_bytes(), f"Incorrect embedded {name} (expected {source.relative_to(ROOT)})")
+
+
 def verify_package(package, stage, version, sha, build_id):
     manifests = validate(stage, version, sha, build_id)
     require(package.name == f"DQD.MIDI.{version}.nupkg", "Incorrect package filename")
@@ -249,8 +258,8 @@ def verify_package(package, stage, version, sha, build_id):
         require(len(names) == len(set(names)), "Duplicate ZIP members")
         payload = set(names)
         # NuGet-generated metadata only, plus the explicit payload.
-        expected = {relative(rid) for rid in RIDS} | {"lib/net10.0/DQD.MIDI.dll",
-                    "README.md", "LICENSE.md", "DQD.MIDI.nuspec", "_rels/.rels", "[Content_Types].xml"}
+        expected = {relative(rid) for rid in RIDS} | set(PACKAGE_DOCUMENTS) | {
+                    "lib/net10.0/DQD.MIDI.dll", "DQD.MIDI.nuspec", "_rels/.rels", "[Content_Types].xml"}
         extra = {n for n in payload if re.fullmatch(r"package/services/metadata/core-properties/[^/]+\.psmdcp", n)}
         require(len(extra) == 1 and payload == expected | extra,
                 f"Package contents mismatch: missing={sorted(expected - payload)}, "
@@ -263,8 +272,7 @@ def verify_package(package, stage, version, sha, build_id):
         xml = ET.fromstring(z.read("DQD.MIDI.nuspec"))
         meta = xml.find("{*}metadata")
         verify_nuspec(meta, version, sha)
-        for file in ("README.md", "LICENSE.md"):
-            require(z.read(file) == (ROOT / file).read_bytes(), f"Incorrect embedded {file}")
+        verify_embedded_documents(z)
         managed = digest(z.read("lib/net10.0/DQD.MIDI.dll"))
     record = dict(provenance(version, sha, build_id), package=package.name, package_id="DQD.MIDI", size_bytes=package.stat().st_size,
                   sha256=digest(package.read_bytes()), managed_sha256=managed, natives=manifests)

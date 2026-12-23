@@ -11,7 +11,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 from release_identity import select, resolve_git_tag, OWNER, RELEASE_REPO
-from package import RIDS, check_release_linux_dependencies, digest, relative, verify_nuspec
+from package import (ROOT, RIDS, check_release_linux_dependencies, digest, relative,
+                     verify_embedded_documents, verify_nuspec)
 from verify_published import verify
 
 SHA = "a" * 40
@@ -158,6 +159,32 @@ class MetadataTests(unittest.TestCase):
                             dict(managed_sha256="0"*64), dict(version="2.3.4-rc.1", release_tag="release-2.3.4-rc.1")):
                     with self.subTest(version=version, bad=bad), self.assertRaises(RuntimeError):
                         verify(path, dict(record, **bad))
+
+
+class PackageDocumentTests(unittest.TestCase):
+    def test_consumer_readme_mapping_and_bytes(self):
+        project = ROOT / "src/DQD.MIDI/DQD.MIDI.csproj"
+        xml = ET.parse(project)
+        self.assertEqual(xml.findtext(".//PackageReadmeFile"), "README.md")
+        readmes = [item for item in xml.findall(".//None") if
+                   item.get("Pack") == "true" and item.get("Include", "").endswith("README.md")]
+        self.assertEqual(len(readmes), 1)
+        self.assertEqual(readmes[0].get("PackagePath"), "/")
+        consumer = ROOT / "docs/nuget/README.md"
+        self.assertEqual((project.parent / readmes[0].get("Include")).resolve(), consumer)
+
+        with tempfile.TemporaryDirectory() as temp:
+            package = Path(temp) / "documents.nupkg"
+            for readme in (consumer, ROOT / "README.md"):
+                with zipfile.ZipFile(package, "w") as archive:
+                    archive.write(readme, "README.md")
+                    archive.write(ROOT / "LICENSE.md", "LICENSE.md")
+                with zipfile.ZipFile(package) as archive:
+                    if readme == consumer:
+                        verify_embedded_documents(archive)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "Incorrect embedded README.md"):
+                            verify_embedded_documents(archive)
 
 
 class LinuxRequirementsTests(unittest.TestCase):
