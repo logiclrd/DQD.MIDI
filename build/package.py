@@ -188,6 +188,7 @@ def build_native(stage, version, sha, build_id, rid, work):
     shutil.copyfile(path, target)
     manifest = dict(common, rid=rid, path=relative(rid), sha256=digest(target.read_bytes()),
                     host=platform.platform(), architecture=platform.machine(),
+                    execution_attempt=os.environ.get("GITHUB_RUN_ATTEMPT", ""),
                     runner=os.environ.get("ImageOS", ""), runner_image=os.environ.get("ImageVersion", ""),
                     cmake=run("cmake", "--version", capture=True),
                     compiler_config="\n".join(p.read_text() for p in
