@@ -1,6 +1,6 @@
 // Independent disposable process; never loads DQD.MIDI or touches endpoints.
 // Replicate initial block-client creation on an owner thread with a run loop.
-#include "client_start_retry.hpp"
+#include "../../native/macos/client_start.hpp"
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMIDI/CoreMIDI.h>
 #include <Foundation/Foundation.h>
@@ -13,7 +13,7 @@
 #include <thread>
 #include <unistd.h>
 
-using namespace client_start_probe;
+using namespace dm_macos::client_start;
 namespace {
 void perform(void*) {}
 void owner(std::promise<Result>& outcome) {
@@ -35,7 +35,7 @@ void owner(std::promise<Result>& outcome) {
             return;
         }
         const auto start=std::chrono::steady_clock::now();
-        auto result=run([&](std::size_t i,int delay){
+        auto outcome_value=run([&](std::size_t i,int delay){
             MIDIClientRef client=0;
             const auto status=MIDIClientCreateWithBlock(CFSTR("DQD B3 disposable client-start probe"),&client,
                 ^(const MIDINotification*){});
@@ -46,6 +46,7 @@ void owner(std::promise<Result>& outcome) {
                 <<" diagnostic=\"initial block-client creation\""<<std::endl;
             return Attempt{status,client};
         },[](int delay){std::this_thread::sleep_for(std::chrono::milliseconds(delay));});
+        const auto result=outcome_value.result;
         outcome.set_value(result);
         if(result==Result::FirstSuccess||result==Result::InlineRecovered)
             CFRunLoopRun();

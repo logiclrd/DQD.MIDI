@@ -726,8 +726,8 @@ failed before READY with `ERROR preparation -304`. This fixture has
 no initialization hook; in the anchor the only OSStatus-valued failure
 in this preparation path is the first `MIDIClientCreateWithBlock`.
 The old fixture omitted the error domain and diagnostic text, so these
-are now printed explicitly. Ordinary activation failure is still
-retained; no production retry or CI success waiver has been added.
+are now printed explicitly. Ordinary activation failure is retained
+unless the tightly scoped initial-client retry below succeeds.
 
 The [coremidi-rs validation notes](https://docs.rs/coremidi-rs/latest/coremidi/)
 describe a last-client/MIDIServer-exit race and persistent same-process
@@ -758,14 +758,45 @@ python3 tests/macos/client_start_race_tests.py
 python3 tests/macos/client_start_race.py build-macos/client_start_race --cycles 80 --seconds 90
 ```
 
-The probe runs in hosted macOS qualification too. Results distinguish
+The probe ran in hosted qualification during investigation; further
+actual churn is manual/explicit workflow-dispatch characterization
+rather than ordinary required transport CI. Its portable shared policy
+and diagnostic harness tests remain required. Results distinguish
 `OBSERVED_INLINE_RECOVERY`, `OBSERVED_INLINE_EXHAUSTION_FRESH_PROCESS_SUCCESS`,
 and `NO_REPRODUCTION` (not evidence of recovery). A different error,
-timeout or failed fresh control is a real diagnostic failure. No
-recovery policy is selected until we obtain actual provider evidence.
-If inline recovery is demonstrated, restrict a production retry to
-initial zero-handle -304 only, with a bounded schedule. If it is not
-possible but a fresh process works, preserve the production error and
-permit one subprocess restart only on the exact diagnosed initial
-activation failure. Do not retry later failures, unrelated errors or
-exhausted harness attempts to hide failures.
+timeout or failed fresh control is a real diagnostic failure.
+
+At `7812e6bf7e2178b7b6537d5dc583db21a5a5cdda`, both macOS 15
+[Intel](https://github.com/logiclrd/DQD.MIDI/actions/runs/51212150640/job/158181227539)
+and [ARM64](https://github.com/logiclrd/DQD.MIDI/actions/runs/51212150640/job/158181227957)
+passed ordinary transport and all 160 raw client creations each
+without -304. The user's Intel 15.7.2 VMware/OpenCore GUI guest
+also reported NO_REPRODUCTION, including 636 cycles in an extended
+run. Successful calls occasionally took ~5.5–5.9 seconds in all
+three environments; the daemon lifecycle was not measured.
+[26 Intel](https://github.com/logiclrd/DQD.MIDI/actions/runs/51212150640/job/158181228111)
+passed ordinary transport but failed raw churn on initial OSStatus
+-2, zero handle, after 30 completed cycles. It correctly did not
+retry this unrelated error. This is genuine diagnostic failure,
+not an ordinary transport failure, and not evidence that -304 is
+recoverable or unrecoverable in the same process.
+
+User-authorized pragmatic decision: production now shares the exact
+bounded retry policy with the probe, despite inconclusive real -304
+reproduction. Only initial `MIDIClientCreateWithBlock` returning
+-304 with zero client ref is retried, using the six delays above
+(1,575 ms total explicit waiting, plus native-call durations).
+The owner thread and permanently pinned module are unchanged;
+each attempt uses a zero-initialized out-ref, and the first
+successful nonzero ref proceeds to normal initialization exactly
+once. Failure with a nonzero ref is not retried or disposed, even
+on -304. A zero ref on success is still a hard failure. Unrelated
+errors and exhausted retries preserve the final native OSStatus,
+operation, attempt count and reason; preparation remains failed
+and cached for process lifetime. No later call, manager or
+context operation is retried, and no automatic subprocess restart
+or CI failure suppression is implemented. The shared policy is
+deterministically qualified; actual recovery effectiveness remains
+a documented provider-dependent unknown. If all attempts fail,
+the consuming application must handle initialization failure;
+retrying in another process may be necessary.

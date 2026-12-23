@@ -31,17 +31,23 @@ int main(int argc,char** argv) {
     CHECK(identity(&client,&worker,&e)==DM_INITIALIZATION_REQUIRED);
     CHECK(!client&&!worker&&!services()&&e.domain==DM_DOMAIN_ABI&&e.code==DM_INITIALIZATION_REQUIRED);
     if(argc==3){
-        CHECK(std::strcmp(argv[2],"--partial-failure")==0);
-        auto fail=reinterpret_cast<Prep>(dlsym(image,"b3_prepare_fail"));CHECK(fail);
-        e={};CHECK(fail(&e)==DM_FAILED&&e.domain==DM_DOMAIN_ABI&&e.code==DM_FAILED);
+        const bool later_304=std::strcmp(argv[2],"--post-client-304")==0;
+        CHECK(later_304||std::strcmp(argv[2],"--partial-failure")==0);
+        auto fail=reinterpret_cast<Prep>(dlsym(image,later_304?"b3_prepare_fail_304":"b3_prepare_fail"));CHECK(fail);
+        const uint32_t domain=later_304?DM_DOMAIN_OSSTATUS:DM_DOMAIN_ABI;
+        const int64_t code=later_304?-304:DM_FAILED;
+        e={};CHECK(fail(&e)==DM_FAILED&&e.domain==domain&&e.code==code);
         std::string message(reinterpret_cast<const char*>(e.text),e.length);
-        CHECK(message=="controlled failure after native anchor client creation");
-        e={};CHECK(identity(&client,&worker,&e)==DM_FAILED&&!client&&!worker);
-        e={};CHECK(prep(&e)==DM_FAILED&&std::string(reinterpret_cast<const char*>(e.text),e.length)==message);
+        CHECK(message==(later_304?"controlled OSStatus -304 after native anchor client creation":
+            "controlled failure after native anchor client creation"));
+        e={};CHECK(identity(&client,&worker,&e)==DM_FAILED&&!client&&!worker&&e.domain==domain&&e.code==code);
+        e={};CHECK(prep(&e)==DM_FAILED&&e.domain==domain&&e.code==code&&
+            std::string(reinterpret_cast<const char*>(e.text),e.length)==message);
         CHECK(dlclose(image)==0);
         image=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL|RTLD_NOLOAD);CHECK(image);
         CHECK(dlclose(image)==0);
-        std::printf("B3 anchor partial activation controlled failure PASS: %u assertions; no retry or false ready\n",assertions);
+        std::printf("B3 anchor partial activation controlled %s failure PASS: %u assertions; no retry or false ready\n",
+            later_304?"post-client -304":"ABI",assertions);
         return 0;
     }
     std::array<std::thread,8> threads;

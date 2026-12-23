@@ -1,7 +1,10 @@
 #include "anchor.hpp"
+#include "client_start.hpp"
 #include <Foundation/Foundation.h>
 #include <dlfcn.h>
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <new>
 
@@ -86,12 +89,27 @@ void Anchor::run() noexcept {
                 native_attempted_=true;
             }
             auto* self=this;
-            auto rc=MIDIClientCreateWithBlock(CFSTR("DQD.MIDI process anchor"),&client_,^(const MIDINotification* note){
-                // The executable image and self outlive all provider blocks.
-                if(self->hooks_.notify)self->hooks_.notify(note);
-            });
-            if(rc)fail(os_error(rc,"MIDIClientCreateWithBlock (process anchor)"));
-            else if(!client_)fail(local_error(DM_FAILED,"CoreMIDI anchor returned no client"));
+            // Only initial activation, on the already-pinned owner thread.
+            // No initialized client, manager or registry operation is retried.
+            const auto creation=client_start::run([&](std::size_t,int) noexcept {
+                MIDIClientRef candidate=0;
+                const auto rc=MIDIClientCreateWithBlock(CFSTR("DQD.MIDI process anchor"),&candidate,^(const MIDINotification* note){
+                    // The executable image and self outlive all provider blocks,
+                    // including those held by a failed initial create.
+                    if(self->hooks_.notify)self->hooks_.notify(note);
+                });
+                return client_start::Attempt{rc,candidate};
+            },[](int delay){std::this_thread::sleep_for(std::chrono::milliseconds(delay));});
+            // Preserve a nonzero ref even on failure; native activation might
+            // be partial, and neither disposal nor another attempt is safe.
+            client_=creation.last.client;
+            if(creation.last.status){
+                char stage[160];
+                (void)std::snprintf(stage,sizeof stage,"MIDIClientCreateWithBlock (process anchor; %zu attempt(s); %s)",
+                    creation.attempts,client_start::name(creation.result));
+                fail(os_error(creation.last.status,stage));
+            }
+            else if(!client_)fail(local_error(DM_FAILED,"MIDIClientCreateWithBlock (process anchor) returned no client"));
             else if(hooks_.initialize) {
                 dm_error e{};
                 if(hooks_.initialize(&e)!=DM_OK)fail(e);
