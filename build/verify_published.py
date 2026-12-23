@@ -6,15 +6,20 @@ identity instead. This tool neither downloads nor publishes packages.
 import argparse
 import json
 from pathlib import Path
+import re
 import xml.etree.ElementTree as ET
 import zipfile
 
 from package import RIDS, digest, machine, relative, require
+from release_identity import is_stable_version
 
 
 def verify(public_package, record):
-    require(record["package_id"] == "DQD.MIDI" and record["version"] == "1.0.0"
-            and record["configuration"] == "Release", "Expected qualified R1 manifest")
+    require(record["package_id"] == "DQD.MIDI" and is_stable_version(record["version"])
+            and record["configuration"] == "Release"
+            and record.get("release_tag") == f"release-{record['version']}"
+            and re.fullmatch(r"[a-f0-9]{40}", record["source"]),
+            "Expected qualified stable release-tag manifest")
     require(set(record["natives"]) == set(RIDS), "Wrong native manifest set")
     with zipfile.ZipFile(public_package) as z:
         names = z.namelist()

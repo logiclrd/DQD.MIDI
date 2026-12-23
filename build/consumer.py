@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from diagnostic_peer import mac_cli
 from package import ROOT, RIDS, digest, local_rid, machine, relative, require
+from release_identity import is_stable_version
 
 ENV = {k: v for k, v in os.environ.items()
        if k.upper() not in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH",
@@ -135,6 +136,8 @@ def main():
                 "Candidate identity differs from workflow identity")
     require(record["configuration"] == "Release" and record["package_id"] == "DQD.MIDI",
             "Not the production package")
+    require(record.get("release_tag") == (f"release-{version}" if is_stable_version(version) else None),
+            "Candidate release tag differs from version")
     require(record["package"] == f"DQD.MIDI.{version}.nupkg", "Unexpected candidate filename")
     package = args.feed / record["package"]
     require(package.stat().st_size == record["size_bytes"], "Candidate package size mismatch")

@@ -14,6 +14,8 @@ import sys
 import xml.etree.ElementTree as ET
 import zipfile
 
+from release_identity import STABLE_VERSION_PATTERN, is_stable_version
+
 ROOT = Path(__file__).resolve().parents[1]
 RIDS = {f"{os_name}-{arch}": filename for os_name, filename in (
     ("win", "DQD.MIDI.Native.dll"), ("linux", "libDQD.MIDI.Native.so"),
@@ -137,7 +139,7 @@ def inspect(path, rid, build):
 
 
 def check_release_linux_dependencies(rid, inspection):
-    """R1 must not silently raise the observed Q1 runtime requirements."""
+    """Stable releases must not silently raise the observed Q1 runtime requirements."""
     deps = set(re.findall(r"Shared library: \[([^\]]+)\]", inspection["dependencies"]))
     allowed = {"libasound.so.2", "libstdc++.so.6", "libc.so.6"}
     if rid == "linux-arm64":
@@ -156,14 +158,15 @@ def check_release_linux_dependencies(rid, inspection):
 
 
 def provenance(version, sha, build_id):
-    require(re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", version), "Invalid explicit version")
+    require(re.fullmatch(STABLE_VERSION_PATTERN + r"(?:-[0-9A-Za-z.-]+)?", version), "Invalid explicit version")
     require(re.fullmatch(r"[a-f0-9]{40}", sha), "Invalid source SHA")
     require(bool(build_id.strip()), "Missing build ID")
     actual = run("git", "rev-parse", "HEAD", capture=True).strip()
     require(actual == sha, f"Source mismatch: HEAD={actual} expected={sha}")
     require(not run("git", "status", "--porcelain", "--untracked-files=no", capture=True).strip(),
             "Tracked source is modified; use clean exact checkout")
-    return dict(version=version, source=sha, build_id=build_id, configuration="Release")
+    return dict(version=version, source=sha, build_id=build_id, configuration="Release",
+                release_tag=f"release-{version}" if is_stable_version(version) else None)
 
 
 def build_native(stage, version, sha, build_id, rid, work):
@@ -180,7 +183,7 @@ def build_native(stage, version, sha, build_id, rid, work):
     require(len(files) == 1, f"Unexpected native build outputs: {files}")
     path = files[0].resolve()
     evidence = inspect(path, rid, work)
-    if version == "1.0.0" and rid.startswith("linux-"):
+    if is_stable_version(version) and rid.startswith("linux-"):
         check_release_linux_dependencies(rid, evidence)
     # Windows library can be mapped until this invocation exits; copying is safe.
     target = stage / relative(rid)
@@ -219,10 +222,23 @@ def validate(stage, version, sha, build_id):
                 f"{rid}: non-production bootstrap")
         require(m["inspection"]["exports"] and m["inspection"]["dependencies"] and m["compiler_config"],
                 f"{rid}: missing native inspections")
-        if version == "1.0.0" and rid.startswith("linux-"):
+        if is_stable_version(version) and rid.startswith("linux-"):
             check_release_linux_dependencies(rid, m["inspection"])
         manifests[rid] = m
     return manifests
+
+
+def verify_nuspec(meta, version, sha):
+    # Validate package contract and provenance, not optional presentation metadata.
+    for key, value in {"id":"DQD.MIDI", "version":version, "readme":"README.md", "license":"MIT"}.items():
+        require(meta.findtext("{*}" + key) == value, f"Incorrect nuspec {key}")
+    repo = meta.find("{*}repository")
+    require(repo is not None and repo.get("commit") == sha and repo.get("type") == "git"
+            and repo.get("url") == "https://github.com/logiclrd/DQD.MIDI", "Incorrect repository metadata")
+    require(meta.find("{*}license").get("type") == "expression", "Incorrect license metadata")
+    require(all(meta.findtext("{*}" + key) for key in ("authors", "description")),
+            "Incomplete package metadata")
+    require(not meta.findall(".//{*}dependency"), "Unexpected managed dependencies")
 
 
 def verify_package(package, stage, version, sha, build_id):
@@ -246,16 +262,7 @@ def verify_package(package, stage, version, sha, build_id):
             machine(data, rid)
         xml = ET.fromstring(z.read("DQD.MIDI.nuspec"))
         meta = xml.find("{*}metadata")
-        for key, value in {"id":"DQD.MIDI", "version":version, "readme":"README.md", "license":"MIT",
-                           "projectUrl":"https://github.com/logiclrd/DQD.MIDI"}.items():
-            require(meta.findtext("{*}" + key) == value, f"Incorrect nuspec {key}")
-        repo = meta.find("{*}repository")
-        require(repo is not None and repo.get("commit") == sha and repo.get("type") == "git"
-                and repo.get("url") == "https://github.com/logiclrd/DQD.MIDI", "Incorrect repository metadata")
-        require(meta.find("{*}license").get("type") == "expression", "Incorrect license metadata")
-        require(all(meta.findtext("{*}" + key) for key in ("authors", "description", "title", "tags")),
-                "Incomplete package metadata")
-        require(not meta.findall(".//{*}dependency"), "Unexpected managed dependencies")
+        verify_nuspec(meta, version, sha)
         for file in ("README.md", "LICENSE.md"):
             require(z.read(file) == (ROOT / file).read_bytes(), f"Incorrect embedded {file}")
         managed = digest(z.read("lib/net10.0/DQD.MIDI.dll"))

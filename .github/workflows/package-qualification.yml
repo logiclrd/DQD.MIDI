@@ -4,12 +4,8 @@ on:
     paths: ['src/**', 'native/**', 'tests/**', 'tools/**', 'build/**', 'README.md', 'LICENSE.md', 'Directory.Build.props', '.github/workflows/package-qualification.yml']
   workflow_dispatch:
     inputs:
-      release_version:
-        description: 'Stable release candidate version (1.0.0); leave both fields empty for prerelease'
-        type: string
-        required: false
-      expected_source:
-        description: 'Full approved release branch commit SHA; required for stable candidate'
+      release_tag:
+        description: 'Release tag (e.g. release-1.0.0); blank for prerelease or dispatch directly on tag'
         type: string
         required: false
 permissions:
@@ -22,11 +18,14 @@ jobs:
       source: ${{ steps.id.outputs.source }}
       build: ${{ steps.id.outputs.build }}
       prefix: ${{ steps.id.outputs.prefix }}
+      tag: ${{ steps.id.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          # Exact PR head, not synthetic merge SHA; all jobs checkout this SHA.
+          # Exact PR head or dispatch commit for identity tooling. Fetch tags to
+          # resolve a release_tag input to a commit; downstream jobs use only that SHA.
+          fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-python@v5
         with:
@@ -35,8 +34,7 @@ jobs:
         run: python build/release_identity_test.py
       - id: id
         env:
-          RELEASE_VERSION: ${{ inputs.release_version }}
-          EXPECTED_SOURCE: ${{ inputs.expected_source }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: python build/release_identity.py
   native:
     needs: identity

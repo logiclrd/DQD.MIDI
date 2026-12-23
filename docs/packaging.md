@@ -15,7 +15,7 @@ metadata, and the following production native files:
 
 The six producing hosts build only the existing production CMake target in
 Release; no binaries committed to Git. Their manifests record source SHA,
-candidate version, workflow run/attempt ID, host/runner image, compiler and
+candidate version, release tag (for stable versions), workflow run/attempt ID, host/runner image, compiler and
 target configuration, SHA256, architecture and real symbol/linkage inspection.
 The sole bootstrap is invoked by build tooling to verify the complete v3
 table, flags zero, without initializing a provider. That is a build check,
@@ -38,7 +38,7 @@ prohibits build RPATH/RUNPATH. These values are necessary but not sufficient
 to establish a distro/OS floor. Q1 both Ubuntu 24.04 producers directly need GLIBC_2.17, GLIBCXX_3.4.30,
 CXXABI_1.3.9 and ALSA_0.9 (highest of each family). Direct libraries are
 libasound.so.2, libstdc++.so.6, libc.so.6, plus ld-linux-aarch64.so.1 on
-ARM64. R1 checks these dependency names and ceilings against actual stable
+ARM64. The release pipeline checks these dependency names and ceilings against actual stable
 producer evidence; a difference requiring higher symbols or other libraries
 blocks release and needs review, not an automatic new floor. The agreed
 tested host matrix is unchanged; no broader distro support is claimed. No system
@@ -74,55 +74,82 @@ an error. Regular source builds/tests do not require staging. The wrapper
 checks the resulting ZIP/nuspec and emits qualification.json with package,
 managed and native hashes/evidence. Only one actual nupkg is emitted; no
 feed pushes. Treat artifacts from a canceled/failed/missing job as missing.
-Ordinary PR and no-input dispatch qualification derives VERSION as
+Ordinary PR and branch dispatch without a release tag derive VERSION as
 `0.0.0-q1.RUN_ID.RUN_ATTEMPT.gSHA12`. All jobs check out the explicit PR
 head SHA (not synthetic merge commit) or dispatch SHA. Artifacts use
 `q1-native-BUILD_ID-RID`, `q1-candidate-BUILD_ID`,
 `q1-consumer-BUILD_ID-RUNNER-attempt-N`, `q1-consumer-log-BUILD_ID-RUNNER-attempt-N`.
 No stable version is selected by default.
 
-## Stable 1.0.0 candidate
+## Stable candidates from release tags
 
-On final R1 source, the maintainer (`logiclrd`) selects
-`arc/midi-1-device-transport-release` in `logiclrd/DQD.MIDI` and dispatches
-[Production package and independent consumers](https://github.com/logiclrd/DQD.MIDI/actions/workflows/package-qualification.yml).
-Specify both `release_version=1.0.0` and `expected_source=<full approved 40-character commit SHA>`.
-For example (authenticated GitHub CLI, not NuGet credentials):
+The maintainer (`logiclrd`) creates a tag on the exact reviewed commit
+containing the release pipeline. Tags have the canonical stable version format
+`release-MAJOR.MINOR.PATCH` (e.g. `release-1.0.0` or `release-1.2.3`),
+with no leading zeros, prerelease suffix or build metadata. Use a lightweight
+or annotated Git tag. The tag is the only release identity input: it determines
+both the version and the source commit. Do not move or reuse release tags.
+
+For example, once the new release source is ready:
 
 ```sh
-gh workflow run package-qualification.yml --repo logiclrd/DQD.MIDI \
-  --ref arc/midi-1-device-transport-release \
-  -f release_version=1.0.0 -f expected_source="$SHA"
+git tag -a release-1.0.0 -m "DQD.MIDI 1.0.0" <reviewed-commit>
+git push origin refs/tags/release-1.0.0
 ```
 
-SHA is the exact reviewed branch head; the gate rejects mismatches, other
-versions, actors, repository/refs and non-dispatch events. Leave both fields
-blank for ordinary qualification. Partial reruns retain the identity job's logical
-build ID and may complete missing artifacts or retry consumers. A full rerun
-creates a new logical build ID. Native and candidate artifact names remain
-immutable: if a retry would replace an already uploaded native or candidate,
-start a full rerun instead. Consumer evidence is named by execution attempt.
-Every consumer sees the same candidate
-identity and bytes, verified via manifest and cache/deployment hashes. Stable
-assembly version must be 1.0.0.0 and informational version includes the source.
-No tag is required for build; Arc Direction tags the exact built SHA later.
+In [Production package and independent consumers](https://github.com/logiclrd/DQD.MIDI/actions/workflows/package-qualification.yml),
+select a branch containing the tag-aware workflow (normally `main`) and enter
+`release-1.0.0` in the `release_tag` field. The selected branch is used for
+identity tooling only; the package jobs build the tag's exact peeled commit,
+not the branch head. Alternatively, dispatch directly on the tag and leave
+the input blank:
 
-Pack emits `r1-stable-candidate-RUN_ID.RUN_ATTEMPT` (30-day retention),
-containing only `DQD.MIDI.1.0.0.nupkg` and `qualification.json`. Manifest
-records source, version, build ID, size, nupkg SHA256, managed SDK/toolchain
-and managed/native digests, native host/compiler/ABI/inspection details.
-The pack summary includes artifact ID/link and hashes. Stable native and
-consumer names replace the ordinary `q1-` prefix with `r1-stable-`.
+```sh
+gh workflow run package-qualification.yml --repo logiclrd/DQD.MIDI --ref release-1.0.0
+# Equivalent using the optional input:
+gh workflow run package-qualification.yml --repo logiclrd/DQD.MIDI --ref main -f release_tag=release-1.0.0
+```
+
+Tag creation alone does not run this package workflow or publish anything.
+The identity job fetches tags, validates the release tag, resolves it to a
+commit, and records the version and exact source SHA for all downstream
+jobs. Tags pointing at non-commits, missing or malformed tags, conflicting tag
+inputs, and direct tag dispatches whose fetched tag disagrees with the event
+commit are rejected. Stable dispatch remains restricted to the maintainer
+in the release repository. A branch dispatch with no tag remains ordinary
+prerelease qualification; PRs never select a stable version.
+
+Partial reruns retain the identity job's logical build ID and exact source
+and may complete missing artifacts or retry consumers. A full rerun creates
+a new logical build ID. Native and candidate artifact names remain immutable:
+if a retry would replace an already uploaded native or candidate, start a
+full rerun instead. Consumer evidence is named by execution attempt. Every
+consumer sees the same candidate identity and bytes, verified via manifest
+and cache/deployment hashes. Stable assembly version must match the three
+tag components with a fourth component of zero, and informational version
+includes the source. Keep the tag immutable, including between full reruns,
+and verify its peeled commit against the candidate before upload.
+
+Pack emits `release-VERSION-candidate-RUN_ID.RUN_ATTEMPT` (30-day retention),
+containing only `DQD.MIDI.VERSION.nupkg` and `qualification.json`. Manifest
+records release tag, source, version, build ID, size, nupkg SHA256, managed
+SDK/toolchain and managed/native digests, native host/compiler/ABI/inspection
+details. The pack summary includes artifact ID/link and hashes. Stable native
+and consumer names replace the ordinary `q1-` prefix with `release-VERSION-`.
+Optional presentation metadata (e.g. project URL, title and tags) can be
+changed or omitted in the project file; the package ID, version, MIT license,
+README, Git repository/source and exact binary payload remain checked.
 **Pack success alone is not qualification.** Wait for six producers, pack,
-eight consumers and relevant exact-head regressions to succeed. Check
+eight consumers and relevant exact-source regressions to succeed. Check
 run/attempt, source and expiry on GitHub and compare the actual nupkg SHA256
 (not Actions ZIP digest) with the manifest. Keep the candidate immutable.
 
 ## Manual upload and public-feed verification
 
 Confirm the package ID/version is not occupied on NuGet.org; any conflict is
-a blocker. Also check no conflicting `v1.0.0` tag exists. Once Arc Direction
-verifies qualification and authorizes upload, download the exact artifact,
+a blocker. Verify that the existing release tag still points to the exact
+commit in qualification.json. Once qualification is verified and upload
+authorized, download the exact artifact,
 extract the nupkg and manifest, and compare the nupkg SHA256 (`sha256sum`
 on Linux, `shasum -a 256` on macOS, `Get-FileHash -Algorithm SHA256` on
 Windows). Submit that exact file via the signed-in NuGet.org
@@ -135,7 +162,8 @@ candidate source or old cache. Repository signing may change the container
 bytes. Check ID, version, repository commit and all seven binary entry SHA256
 digests against the stable manifest (do not require the signed nupkg's
 whole-file hash to match the unsigned submission). For example, after
-downloading the public nupkg and matching qualification.json:
+downloading the public nupkg and matching release-tag qualification.json
+(the 1.0.0 examples below use the selected release version):
 
 ```sh
 python build/verify_published.py /path/to/public/DQD.MIDI.1.0.0.nupkg /path/to/qualification.json
@@ -272,9 +300,10 @@ Prior native fault tests and accepted limitations are in the backend docs.
 R1 stable qualification is a separate run, not implied by Q1 success.
 No production transport change is intended. Do not repeat the full user
 desktop suite solely for metadata/workflow/docs changes, but do not label
-Q1 desktop tests as tests of 1.0.0. Record final stable run/attempt,
-artifact/expiry, exact source and hashes, and consumer/regression outcomes
-in PR #8 and the release record (not a post-build source edit). Physical
+Q1 desktop tests as tests of 1.0.0. The initial branch-based R1 candidate is
+historical evidence only after the tag-based rebuild. Record the final tagged
+stable run/attempt, artifact/expiry, exact tag/source and hashes, and
+consumer/regression outcomes in the release record (not a post-build source edit). Physical
 device, ARM64 Linux/Windows virtual peer exchange, older OS, rare actual
 provider recovery, NativeAOT, trimming and single-file remain unqualified.
 A skipped/canceled/never-executed job is not a pass.

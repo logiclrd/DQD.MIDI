@@ -169,8 +169,9 @@ internal static class Smoke
         var version = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
         Console.WriteLine($"Managed={assembly.Location}; version={version}");
         Check(version == args[0] + "+" + args[3], "candidate managed version and source revision");
-        if (args[0] == "1.0.0")
-            Check(assembly.GetName().Version == new Version(1, 0, 0, 0), "stable assembly version");
+        if (Version.TryParse(args[0], out var stable) && stable.Build >= 0 && stable.Revision < 0)
+            Check(assembly.GetName().Version == new Version(stable.Major, stable.Minor, stable.Build, 0),
+                "stable assembly version");
         Check(!NativeLoaded(), "managed assembly load does not load native backend");
         var mode = args.Length > 1 ? args[1] : "positive";
         var runtimePath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(RuntimeEnvironment.GetRuntimeDirectory()));

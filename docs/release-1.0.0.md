@@ -1,6 +1,6 @@
 # DQD.MIDI 1.0.0 — proposed release record
 
-**Pending qualification and manual publication.** MIT; first stable neutral
+**Pending final tag-based qualification and manual publication.** MIT; first stable neutral
 .NET 10 device transport. No package availability is asserted by this source.
 
 - Six managed/native Release RID combinations: win-x64, win-arm64,
@@ -30,14 +30,14 @@ of the already-qualified artifact):
 | Evidence | Required value |
 |---|---|
 | Package | DQD.MIDI 1.0.0; DQD.MIDI.1.0.0.nupkg |
-| Exact source / suggested tag | Qualified dispatch SHA; v1.0.0 points to that SHA, not a synthetic merge or later documentation commit |
+| Exact tag / source | Existing release-1.0.0 tag; its peeled commit must match the exact source SHA used throughout qualification |
 | Workflow | Stable run link, attempt, build ID |
 | Artifact | ID, exact link/name, expiry, package byte size and SHA256 (not Actions ZIP SHA) |
 | Entry digests | qualification.json managed SHA and six native digests, recorded producer toolchain/inspection |
 | Independent consumers | Six native producers, pack, eight hosted consumer job links/results including actual provider scope; exact-head regressions |
 | Owner | Confirms manual upload of exact artifact, no automated publication |
 | Public verification | Listing/version, nuspec identity and source, managed/six native entries match qualification manifest after possible repository signing; fresh public-only exact restore and matching-host publish/load/smoke |
-| Handoff | PR #8 integrated, exact tag verified, release/arc evidence linked, Heresy M2 consumes verified version |
+| Handoff | PR #8 integrated, final tagged candidate qualified, exact tag verified, release/arc evidence linked, Heresy M2 consumes verified version |
 
 No version overwrite, repacking or tag movement. A canceled/failed stable
 run remains unqualified until all required jobs succeed. Partial retries may
