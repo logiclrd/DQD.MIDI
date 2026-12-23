@@ -40,4 +40,6 @@ of the already-qualified artifact):
 | Handoff | PR #8 integrated, exact tag verified, release/arc evidence linked, Heresy M2 consumes verified version |
 
 No version overwrite, repacking or tag movement. A canceled/failed stable
-run remains unqualified; a new source or attempt requires a coherent rebuild.
+run remains unqualified until all required jobs succeed. Partial retries may
+complete the same immutable logical build; a new source or logical build ID
+requires a coherent rebuild.
