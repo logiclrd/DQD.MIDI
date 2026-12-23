@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - tests/macos/first_client_gate.mm
+      - .github/workflows/package-qualification.yml
       - .github/workflows/b3-first-client-gate.yml
   workflow_dispatch:
 jobs:

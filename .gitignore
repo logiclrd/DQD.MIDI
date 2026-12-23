@@ -55,3 +55,7 @@ CodeCoverage/
 *.VisualState.xml
 TestResult.xml
 nunit-*.xml
+
+# Q1 local staging and Python bytecode
+/build-*/
+__pycache__/

@@ -4,10 +4,35 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PackageId>DQD.MIDI</PackageId>
+    <Title>DQD.MIDI — MIDI 1.0 device transport</Title>
+    <Description>Headless, pull-based MIDI 1.0 input and output for .NET on Windows, Linux and macOS.</Description>
+    <Authors>Jonathan Gilbert (logiclrd)</Authors>
+    <PackageTags>midi;audio;transport;cross-platform</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
-    <IsPackable>false</IsPackable>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <RepositoryUrl>https://github.com/logiclrd/DQD.MIDI</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <IsPackable>true</IsPackable>
+    <GeneratePackageOnBuild>false</GeneratePackageOnBuild>
+    <Version Condition="'$(DqdPackageVersion)' != ''">$(DqdPackageVersion)</Version>
+    <RepositoryCommit Condition="'$(DqdSourceCommit)' != ''">$(DqdSourceCommit)</RepositoryCommit>
+    <DqdPython Condition="'$(DqdPython)' == ''">python</DqdPython>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="DQD.MIDI.Tests" />
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
+    <None Include="../../LICENSE.md" Pack="true" PackagePath="/" />
+    <!-- NuGet appends the glob's RecursiveDir and file name to this directory. -->
+    <None Include="$(DqdAssetRoot)/runtimes/**/*" Condition="'$(DqdAssetRoot)' != ''"
+          Pack="true" PackagePath="runtimes/" />
   </ItemGroup>
+  <Target Name="RequireValidatedProductionAssets" BeforeTargets="GenerateNuspec">
+    <Error Condition="'$(DqdAssetRoot)' == '' Or '$(DqdPackageVersion)' == '' Or '$(DqdSourceCommit)' == '' Or '$(DqdBuildId)' == ''"
+           Text="DQD.MIDI pack requires complete validated production staging: use build/package.py pack (asset root, candidate version, source commit and build ID)." />
+    <Error Condition="'$(NoBuild)' == 'true'" Text="DQD.MIDI packing must build the matching managed assembly; --no-build is not supported." />
+    <Error Condition="'$(PackageVersion)' != '$(DqdPackageVersion)' Or '$(Version)' != '$(DqdPackageVersion)' Or '$(RepositoryCommit)' != '$(DqdSourceCommit)' Or '$(Configuration)' != 'Release'"
+           Text="DQD.MIDI pack requires matching version, source commit and Release configuration." />
+    <Exec Command="&quot;$(DqdPython)&quot; &quot;$(MSBuildProjectDirectory)/../../build/package.py&quot; validate &quot;$(DqdAssetRoot)&quot; &quot;$(DqdPackageVersion)&quot; &quot;$(DqdSourceCommit)&quot; &quot;$(DqdBuildId)&quot;" />
+  </Target>
 </Project>
