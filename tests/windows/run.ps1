@@ -72,6 +72,7 @@ try {
     $arguments = @("$build/consumer/WindowsConsumer.dll")
     if ($FixtureA) {$arguments += @($FixtureA,$FixtureB)}
     if ($Interactive) {$arguments += '--interactive'}
+    Run dotnet @("$build/consumer/WindowsConsumer.dll",'--prepare-first')
     Run dotnet $arguments
     if ($FixtureA) {Run "$native/windows_native_fault_tests.exe" @($FixtureA,"$build/consumer/b2-fixture-a.ids")}
     else {Write-Host 'Native WinRT virtual traffic unavailable/not requested; not qualified.'}

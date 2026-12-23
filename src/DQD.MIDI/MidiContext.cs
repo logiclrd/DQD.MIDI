@@ -16,6 +16,131 @@ public sealed unsafe class MidiContext : IDisposable
     private MidiContext(Native.Api api, nint pointer) { this.api = api; handle = new(pointer, api); }
     internal nint TestPointer => Pointer;
 
+    /// <summary>Prepare MIDI process infrastructure. Required before TryCreate on macOS;
+    /// no-op with respect to native infrastructure on Windows and Linux.</summary>
+    /// <param name="dispatchToMainThread">When required by the native runtime,
+    /// a service that posts the supplied action exactly once to the actual OS
+    /// main thread and returns promptly. Not used on Windows/Linux or after
+    /// successful process preparation. On a verified main thread preparation
+    /// runs inline; no post is necessary. The service is not retained.</param>
+    /// <remarks>On macOS the caller affirms that DQD.MIDI is the first and exclusive
+    /// CoreMIDI integration in the process for its lifetime. On runtimes with
+    /// main-thread metadata APIs the actual native main loop must also continue
+    /// to be serviced. A successful dispatch does not verify future loop service.
+    /// Off-main calls may wait up to ten seconds after posting; concurrent
+    /// preparation returns ProcessInitializationInProgress, not a blocking wait.
+    /// Failure after anchor activation is fail-closed; restart the process.
+    /// The native anchor persists until process exit; there is no disposal or lease.
+    /// Independent duplicate native images or versions need not cooperate.</remarks>
+    public static MidiProcessInitialization TryInitializeProcess(Action<Action>? dispatchToMainThread = null) =>
+        InitializeProcess(false, dispatchToMainThread);
+    internal static MidiProcessInitialization InitializeProcessForTest(Action<Action>? dispatchToMainThread = null) =>
+        InitializeProcess(true, dispatchToMainThread);
+
+    // A posted action owns only one small transaction, not the supplied
+    // dispatcher, caller's context, or a borrowed pointer. Native code is
+    // pinned before a request is posted. Late/duplicate actions are inert.
+    private sealed class PreparationWork(Native.Api api, ulong token)
+    {
+        private int claimed;
+        internal readonly TaskCompletionSource<MidiTransportException?> Completion =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal void Abandon() => Interlocked.Exchange(ref claimed, 1);
+        internal void Execute()
+        {
+            if (Interlocked.Exchange(ref claimed, 1) != 0) return;
+            try
+            {
+                var error = Prepare(api, Native.PrepStage.Main, token);
+                Completion.TrySetResult(error);
+            }
+            catch (Exception e)
+            {
+                Completion.TrySetResult(DispatchFailure("execute main-thread preparation", e.Message));
+            }
+        }
+    }
+
+    private static MidiTransportException DispatchFailure(string operation, string message) =>
+        new(MidiFailure.MainThreadDispatchFailed, new(operation, 0, 0, message));
+
+    private static MidiTransportException? Prepare(Native.Api api, Native.PrepStage stage, ulong token)
+    {
+        Native.Error error = default;
+        var status = api.InitializeProcess((uint)stage, &token, &error);
+        return status == Native.Status.Ok ? null : Native.Failure("initialize process: " + stage, status, error);
+    }
+
+    private static MidiProcessInitialization InitializeProcess(bool allowTest, Action<Action>? dispatchToMainThread)
+    {
+        try
+        {
+            var api = Negotiate(allowTest);
+            Native.Error error = default; ulong token = 0;
+            var stage = dispatchToMainThread is null ? Native.PrepStage.Begin : Native.PrepStage.BeginDispatch;
+            var status = api.InitializeProcess((uint)stage, &token, &error);
+            if (status == Native.Status.Ok) return new(null);
+            if (status != Native.Status.PrepareMainPending)
+                return new(Native.Failure("initialize process", status, error));
+            // Native transaction is exclusively owned by this invocation. The
+            // worker's private anchor has completed; it never waits on this work.
+            PreparationWork? work = null;
+            bool committed = false;
+            try
+            {
+                work = new PreparationWork(api, token);
+                if (dispatchToMainThread is null)
+                    return new(DispatchFailure("initialize process", "Native backend requested an unavailable dispatcher."));
+                if (Prepare(api, Native.PrepStage.IsMain, token) is null)
+                    work.Execute();
+                else
+                {
+                    try { dispatchToMainThread(work.Execute); }
+                    catch (Exception e) { return new(DispatchFailure("post main-thread preparation", e.Message)); }
+                }
+                if (!work.Completion.Task.Wait(TimeSpan.FromSeconds(10)))
+                    return new(DispatchFailure("execute main-thread preparation", "Main-thread action did not complete within ten seconds."));
+                if (work.Completion.Task.Result is {} mainError) return new(mainError);
+                var commitError = Prepare(api, Native.PrepStage.Commit, token);
+                committed = commitError is null;
+                return new(commitError);
+            }
+            finally
+            {
+                work?.Abandon();
+                if (!committed) _ = Prepare(api, Native.PrepStage.Abandon, token);
+            }
+        }
+        catch (MidiTransportException e) { return new(e); }
+        catch (Exception e) when (IsLoadFailure(e)) { return new(LoadFailure(e)); }
+    }
+
+    private static bool IsLoadFailure(Exception e) =>
+        e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or PlatformNotSupportedException;
+    private static MidiTransportException LoadFailure(Exception e) =>
+        new(MidiFailure.Unavailable, new("load native backend", 0, e.HResult, e.Message));
+
+    private static Native.Api Negotiate(bool allowTest)
+    {
+        Native.Api api = default;
+        var status = Native.GetApi(Native.Version, (uint)sizeof(Native.Api), &api);
+        if (status != Native.Status.Ok || api.Version != Native.Version || api.Size != sizeof(Native.Api) ||
+            !api.Complete || api.Reserved != 0 || (api.Flags & ~1u) != 0)
+            throw Native.Failure("ABI negotiation", Native.Status.Incompatible);
+        if ((api.Flags & 1) != 0 && !allowTest)
+            throw new MidiTransportException(MidiFailure.Unavailable, new("initialization", 0, 0, "Test-only backend."));
+        if (api.Frequency() != Stopwatch.Frequency) throw Native.Failure("clock frequency", Native.Status.Incompatible);
+        for (int i = 0; i < 8; i++)
+        {
+            long before = Stopwatch.GetTimestamp(), sample = api.Timestamp(), after = Stopwatch.GetTimestamp();
+            if (sample < before || sample > after) throw Native.Failure("clock domain", Native.Status.Incompatible);
+        }
+        return api;
+    }
+
+    /// <summary>Create an independent context with reconciled native history.
+    /// On macOS returns ProcessInitializationRequired before explicit successful
+    /// process preparation; never implicitly activates CoreMIDI.</summary>
     public static MidiAvailability TryCreate() => Create(false);
     internal static MidiAvailability CreateForTest() => Create(true);
     private static MidiAvailability Create(bool allowTest)
@@ -24,21 +149,10 @@ public sealed unsafe class MidiContext : IDisposable
         MidiContext? context = null;
         try
         {
-            var status = Native.GetApi(1, (uint)sizeof(Native.Api), &api);
-            if (status != Native.Status.Ok || api.Version != 1 || api.Size != sizeof(Native.Api) ||
-                !api.Complete || (api.Flags & ~1u) != 0)
-                throw Native.Failure("ABI negotiation", Native.Status.Incompatible);
-            if ((api.Flags & 1) != 0 && !allowTest)
-                throw new MidiTransportException(MidiFailure.Unavailable, new("initialization", 0, 0, "Test-only backend."));
-            if (api.Frequency() != Stopwatch.Frequency) throw Native.Failure("clock frequency", Native.Status.Incompatible);
-            for (int i = 0; i < 8; i++)
-            {
-                long before = Stopwatch.GetTimestamp(), sample = api.Timestamp(), after = Stopwatch.GetTimestamp();
-                if (sample < before || sample > after) throw Native.Failure("clock domain", Native.Status.Incompatible);
-            }
+            api = Negotiate(allowTest);
             Native.Error error = default;
             nint pointer = 0;
-            status = api.Create(&pointer, &error);
+            var status = api.Create(&pointer, &error);
             if (status != Native.Status.Ok) throw Native.Failure("initialize", status, error);
             if (pointer == 0) throw Native.Failure("initialize", Native.Status.Failed);
             try { context = new(api, pointer); }
@@ -50,10 +164,10 @@ public sealed unsafe class MidiContext : IDisposable
             return new(context, null);
         }
         catch (MidiTransportException e) { context?.Dispose(); return new(null, e); }
-        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or PlatformNotSupportedException)
+        catch (Exception e) when (IsLoadFailure(e))
         {
             context?.Dispose();
-            return new(null, new(MidiFailure.Unavailable, new("load native backend", 0, e.HResult, e.Message)));
+            return new(null, LoadFailure(e));
         }
         catch { context?.Dispose(); throw; }
     }
@@ -82,12 +196,17 @@ public sealed unsafe class MidiContext : IDisposable
             for (int i = 0; i < snapshot.Count; i++) result.Add(Native.Convert(identity, entries[i]));
             return new(snapshot.Revision, snapshot.Valid != 0, result.MoveToImmutable())
             {
-                Diagnostic = snapshot.Valid == 0 && error.Domain != 0
-                    ? Native.Diagnostic("observer", error, "Observation history lost.") : null
+                Diagnostic = error.Domain != 0
+                    ? Native.Diagnostic("observer", error, snapshot.Valid == 0 ? "Observation history lost." : "Inventory observation warning.") : null
             };
         }
     }
 
+    /// <summary>Reconcile the native inventory and recover a lost observation baseline.
+    /// On macOS, call on the actual OS main thread for a fresh read of the UMP
+    /// manager cache as well. This cannot force the provider to update its cache.
+    /// An off-main call never waits for main; if the mirror is invalid it requests
+    /// main-loop recovery and reports HistoryLost until the caller can retry.</summary>
     public void Refresh()
     {
         lock (gate)

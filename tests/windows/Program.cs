@@ -90,6 +90,10 @@ internal static class Program
         Assembly.Load("DQD.MIDI");
         Check(GetModuleHandle("DQD.MIDI.Native.dll")==0,"assembly load does not load native DLL");
         Check(Apartment()==before,"assembly load leaves caller apartment unchanged");
+        ApartmentSmoke(false);ApartmentSmoke(true); // no process preparation required
+        var beforePreparation=Apartment();
+        for(int i=0;i<10;i++)Check(MidiContext.TryInitializeProcess(_=>throw new Exception("no-op preparation dispatched")).IsInitialized,"no-op process preparation");
+        Check(Apartment()==beforePreparation,"preparation leaves caller apartment unchanged");
         ApartmentSmoke(false);ApartmentSmoke(true);
         Check(GetModuleHandle("DQD.MIDI.Native.dll")!=0,"pinned image remains loaded after contexts dispose");
         Report("B2-T1","actual unpackaged neutral native activation, both watchers, two caller conditions, recreate");
@@ -428,6 +432,17 @@ internal static class Program
             Console.WriteLine($"OS={Environment.OSVersion}; runtime={RuntimeInformation.FrameworkDescription}; process={RuntimeInformation.ProcessArchitecture}; OS architecture={RuntimeInformation.OSArchitecture}; Stopwatch.Frequency={Stopwatch.Frequency}; package status={package}");
             Check(package==15700,"unpackaged consumer");
             Check(RuntimeInformation.ProcessArchitecture==RuntimeInformation.OSArchitecture,"native process architecture");
+            if(args.Contains("--prepare-first")){
+                var before=Apartment();
+                using var process=Process.GetCurrentProcess();
+                var threads=process.Threads.Count;
+                for(int i=0;i<20;i++)Check(MidiContext.TryInitializeProcess(_=>throw new Exception("no-op preparation dispatched")).IsInitialized,"preparation before any native context");
+                Check(Apartment()==before,"no-op prep does not initialize caller apartment");
+                process.Refresh();
+                Console.WriteLine($"Preparation-only process threads before/after={threads}/{process.Threads.Count}");
+                ApartmentSmoke(false);ApartmentSmoke(true);
+                return 0;
+            }
             if(args.Length>=2)File.Delete(Path.Combine(AppContext.BaseDirectory,"b2-fixture-a.ids"));
             Smoke();
             if(args.Length>=2)VirtualSuite(args[0],args[1],args.Contains("--interactive"));

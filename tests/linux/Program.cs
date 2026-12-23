@@ -105,11 +105,22 @@ internal static class Program
         for(int i=0;i<12;i++)messages.Add([0x90,42,5]);
         return messages.ToArray();
     }
-    public static int Main()
+    public static int Main(string[] args)
     {
         Console.WriteLine($"OS={RuntimeInformation.OSDescription}; arch={RuntimeInformation.ProcessArchitecture}; runtime={RuntimeInformation.FrameworkDescription}; Stopwatch={Stopwatch.Frequency}; ALSA={Peer.Version}");
         int fdBefore=SeqFds(),threadsBefore=Threads();
         Check(typeof(MidiContext).Assembly.GetName().Name=="DQD.MIDI"&&SeqFds()==fdBefore,"assembly load does not open sequencer");
+        if(args.Contains("--prepare-first")){
+            for(int i=0;i<20;i++)
+                Check(MidiContext.TryInitializeProcess(_=>throw new Exception("no-op preparation dispatched")).IsInitialized&&SeqFds()==fdBefore,"process prep before any context leaves sequencer closed");
+            Console.WriteLine($"Prepare-first only: seq-fds={SeqFds()}, threads before/after={threadsBefore}/{Threads()}");
+            var initialized=MidiContext.TryCreate();
+            if(initialized.Context is {} prepared){
+                using(prepared)Check(prepared.GetInventory().IsAuthoritative,"prepared ordinary context");
+                Until(()=>SeqFds()==fdBefore,"prepared context descriptors released");
+            } else Check(initialized.Error?.Diagnostic is { NativeDomain:7, NativeCode:<0, Operation:"initialize" },"actual native service unavailability after preparation");
+            return 0;
+        }
         var available=MidiContext.TryCreate();
         int peerRc=Peer.TryOpen(out Peer? peer);
         if(!available.IsAvailable)
@@ -117,7 +128,13 @@ internal static class Program
             peer?.Dispose();
             Console.WriteLine($"Availability error: {available.Error?.Failure}; {available.Error?.Diagnostic}; independent peer={peerRc}");
             Check(peerRc<0&&available.Error?.Diagnostic is { NativeDomain:7, NativeCode:<0, Operation:"initialize" },"actual native unavailability, not loader/empty/inventory error");
-            Check(SeqFds()==fdBefore,"partial init did not leak");Report("B1-T1","native load and actual unavailability");
+            Check(SeqFds()==fdBefore,"partial init did not leak");
+            for(int i=0;i<10;i++)Check(MidiContext.TryInitializeProcess(_=>throw new Exception("no-op preparation dispatched")).IsInitialized&&SeqFds()==fdBefore,"no-op preparation");
+            var afterPreparation=MidiContext.TryCreate();
+            using(afterPreparation.Context)
+                Check(!afterPreparation.IsAvailable&&afterPreparation.Error?.Diagnostic is { NativeDomain:7, NativeCode:<0, Operation:"initialize" },"same service-unavailable result after prep");
+            Check(SeqFds()==fdBefore,"prep/unavailable create did not leak");
+            Report("B1-T1","native load and actual unavailability");
             Console.WriteLine("NATIVE I/O NOT EXECUTED (exit 77)");return 77;
         }
         using(peer!)
@@ -377,6 +394,9 @@ internal static class Program
             Console.WriteLine("Additional controlled barriers and FIFO tests run in separate fault variant; physical and actual UMP-provider tests UNEXERCISED.");
         }
         Until(()=>SeqFds()==fdBefore,"all sequencer descriptors released");
+        int threadsAtPreparation=Threads();
+        for(int i=0;i<10;i++)Check(MidiContext.TryInitializeProcess(_=>throw new Exception("no-op preparation dispatched")).IsInitialized&&SeqFds()==fdBefore,"no-op preparation");
+        Console.WriteLine($"Process preparation: seq-fds={SeqFds()}, process threads before/after={threadsAtPreparation}/{Threads()}");
         using(var last=Context())Check(last.GetInventory().IsAuthoritative,"context recreation");
         Until(()=>SeqFds()==fdBefore,"recreated context released");
         Console.WriteLine($"B1 public production suite completed: {assertions} assertions; seq-fds before/after={fdBefore}/{SeqFds()}; threads before/after={threadsBefore}/{Threads()}");

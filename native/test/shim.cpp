@@ -10,6 +10,12 @@ void diagnostic(dm_error* e, int64_t code, const char* text) noexcept {
     *e={}; e->domain=DM_DOMAIN_TEST; e->code=code;
     e->length=static_cast<uint32_t>(std::strlen(text)); std::memcpy(e->text,text,e->length);
 }
+dm_status DM_CALL initialize_process(uint32_t stage,uint64_t* token,dm_error* e) noexcept {
+    if(stage!=DM_PREP_BEGIN&&stage!=DM_PREP_BEGIN_DISPATCH)return DM_FAILED;
+    *token=0;
+    if(fixture_mode.load()&128){diagnostic(e,8,"injected process preparation failure");return DM_FAILED;}
+    return DM_OK;
+}
 int64_t DM_CALL bad_frequency() noexcept {return frequency()+1;}
 template<class R> void retire(R& r,uint32_t reason,int64_t code,const char* msg,uint32_t operation) noexcept {
     dm_error e{}; diagnostic(&e,code,msg); dm_policy::retire(r,reason,e,operation);
@@ -18,7 +24,7 @@ template<class R> void retire(R& r,uint32_t reason,int64_t code,const char* msg,
 struct dm_context : State<data_capacity,control_capacity> {
     bool observer_failed=false;
     bool hold_open=false, fail_open=false, fail_send=false, fail_close=false;
-    bool prime_capture=false, reverse_snapshot=false, hold_send=false, send_waiting=false;
+    bool prime_capture=false, reverse_snapshot=false, hold_send=false, send_waiting=false, snapshot_warning=false;
     unsigned waiters=0;
     std::array<Physical,DM_MAX_ENDPOINTS> physical{};
     uint64_t sends=0, last_generation=0;
@@ -28,6 +34,7 @@ struct dm_context : State<data_capacity,control_capacity> {
 namespace {
 dm_status DM_CALL create(dm_context** result,dm_error* error) noexcept {
     *result=nullptr;
+    if(fixture_mode.load()&256){diagnostic(error,9,"process preparation required");return DM_INITIALIZATION_REQUIRED;}
     if(fixture_mode.load()&8){diagnostic(error,7,"injected initialization failure");return DM_FAILED;}
     try {
         auto* c=new dm_context;
@@ -65,6 +72,7 @@ dm_status DM_CALL snapshot(dm_context* c,dm_snapshot* s,dm_endpoint* endpoints,u
     if(c->stopped)return DM_CLOSED;
     *s={c->revision,0,c->valid?1u:0u};
     if(!c->valid && e)*e=c->history_error;
+    if(c->valid&&c->snapshot_warning)diagnostic(e,10,"injected omitted endpoint warning");
     if(c->valid) for(unsigned i=0;i<c->observed.size();++i) {
         const auto& o=c->observed[c->reverse_snapshot?c->observed.size()-1-i:i];
         if(!o.key)continue;
@@ -165,10 +173,14 @@ void DM_CALL release(dm_context* c,uint64_t gen) noexcept {
 }
 extern "C" DM_EXPORT dm_status DM_CALL dqd_midi_get_api(uint32_t version,uint32_t size,dm_api* result) {
     if((fixture_mode.load()&1) || version!=DM_VERSION || size!=sizeof(dm_api) || !result)return DM_INCOMPATIBLE;
-    *result={DM_VERSION,sizeof(dm_api),1,0,frequency,timestamp,create,shutdown,destroy,activity,wake,wait,
+    *result={DM_VERSION,sizeof(dm_api),1,0,frequency,timestamp,initialize_process,create,shutdown,destroy,activity,wake,wait,
         snapshot,refresh,get_change,begin,publish,cancel,send,read,terminal,close,release};
     if(fixture_mode.load()&2)result->read=nullptr;
     if(fixture_mode.load()&4)result->frequency=bad_frequency;
+    if(fixture_mode.load()&512)result->initialize_process=nullptr;
+    if(fixture_mode.load()&1024)result->version=1;
+    if(fixture_mode.load()&2048)result->size-=8;
+    if(fixture_mode.load()&4096)result->reserved=1;
     return DM_OK;
 }
 extern "C" DM_EXPORT void DM_CALL dm_test_mode(uint32_t mode) noexcept {fixture_mode.store(mode);}
@@ -203,7 +215,7 @@ extern "C" DM_EXPORT void DM_CALL dm_test_invalidate(dm_context* c,int observer)
 extern "C" DM_EXPORT void DM_CALL dm_test_flags(dm_context* c,uint32_t flags) noexcept {
     std::lock_guard lock(c->mutex);
     c->hold_open=(flags&1)!=0;c->fail_open=(flags&2)!=0;c->fail_send=(flags&4)!=0;c->fail_close=(flags&8)!=0;
-    c->prime_capture=(flags&16)!=0;c->reverse_snapshot=(flags&32)!=0;c->hold_send=(flags&64)!=0;
+    c->prime_capture=(flags&16)!=0;c->reverse_snapshot=(flags&32)!=0;c->hold_send=(flags&64)!=0;c->snapshot_warning=(flags&128)!=0;
     // Complete all pending operations when hold cleared; canceled slot reclaimed only now.
     if(!c->hold_open)for(auto& r:c->routes)if(r.pending){r.pending=false;if(r.abandoned)r={};}
     signal(*c);

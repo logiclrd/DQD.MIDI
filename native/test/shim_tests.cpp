@@ -18,7 +18,14 @@ static unsigned assertions=0;
 #define CHECK(x) do {++assertions;if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::abort();}}while(0)
 int main(){
     dm_api a{};CHECK(dqd_midi_get_api(99,sizeof a,&a)==DM_INCOMPATIBLE);
+    CHECK(dqd_midi_get_api(1,168,&a)==DM_INCOMPATIBLE&&a.version==0);
+    CHECK(dqd_midi_get_api(2,sizeof a,&a)==DM_INCOMPATIBLE&&a.version==0);
+    CHECK(dqd_midi_get_api(DM_VERSION,168,&a)==DM_INCOMPATIBLE&&a.version==0);
     CHECK(dqd_midi_get_api(DM_VERSION,sizeof a,&a)==DM_OK&&a.flags==1);
+    CHECK(a.initialize_process!=nullptr);
+    dm_error preparation{};uint64_t prep_token=99;
+    CHECK(a.initialize_process(DM_PREP_BEGIN,&prep_token,&preparation)==DM_OK&&preparation.domain==0&&prep_token==0);
+    CHECK(a.initialize_process(DM_PREP_BEGIN,&prep_token,&preparation)==DM_OK&&preparation.domain==0&&prep_token==0);
     CHECK(a.frequency()>0&&a.timestamp()>0);
     dm_context* c=nullptr;dm_error error{};CHECK(a.create(&c,&error)==DM_OK);
     dm_snapshot snap{};dm_endpoint endpoints[DM_MAX_ENDPOINTS]{};

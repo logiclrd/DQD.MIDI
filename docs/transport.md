@@ -5,16 +5,85 @@ described in [Linux backend](backends/linux.md); platform qualification is separ
 The sole managed project targets net10.0. The logical library name is
 DQD.MIDI.Native; the runtime resolves it normally. Eventual native assets
 are runtimes/{win,linux,osx}-{x64,arm64}/native/ with conventional
-.dll, lib*.so or lib*.dylib names; no caller resolver or UI pump.
+.dll, lib*.so or lib*.dylib names; no caller resolver or UI framework dependency.
 DQD.ForkPTY uses ordinary resolution and RID asset packaging; unlike its
 platform-specific interop classes, this project uses one neutral class.
 The project intentionally cannot pack until production assets exist. The
 test-only native table advertises a test flag; public initialization refuses
 it. No native call is made merely by loading the assembly.
 
+## Process preparation
+
+Call `MidiContext.TryInitializeProcess(dispatchToMainThread)` at application startup before
+independent CoreMIDI use by any component in the process. On macOS this
+affirms that DQD.MIDI owns first and exclusive CoreMIDI use for the process
+lifetime. This includes dependencies; it does not prohibit other processes,
+system services or hardware using CoreMIDI. Mixed same-process use is not
+supported, including configurations that happened to work in experiments.
+The library cannot verify the affirmation; misuse may yield undetectably stale
+native observations. Success does not establish context availability.
+Preparation is explicit and idempotent, with no lease or context to dispose.
+The native macOS anchor persists across zero contexts until process exit.
+`TryCreate()` without successful preparation on macOS fails with
+`MidiFailure.ProcessInitializationRequired` (not a test for prior use).
+Each context must independently establish trustworthy history.
+On macOS 15+ the CoreMIDI UMP endpoint manager requires an actual OS
+main-thread execution service and ongoing native main-event-loop service.
+Supply an `Action<Action>` which posts the supplied action once to that
+thread and returns promptly; the library runs inline if already on that
+thread. Missing service is rejected before activating CoreMIDI, even
+on main. Off-main preparation waits at most ten seconds after the
+dispatcher returns for completion. Concurrent setup returns
+`ProcessInitializationInProgress`; it never waits for the other caller.
+Throwing, running on a wrong thread, or timing out produces
+`MainThreadDispatchFailed`; late/duplicate actions cannot commit.
+Once native activation has occurred a failed preparation is fail-closed:
+restart the process. The dispatcher is never retained for later use.
+An enqueue return is not execution, and successful preparation cannot
+verify ongoing native main-loop service. On genuinely older macOS the
+optional manager is absent; support not otherwise established is unknown
+and no dispatcher is required. The private CoreMIDI worker remains
+independent; normal synchronous transport calls do not post or pump main.
+CoreMIDI can post metadata notifications outside the OS main thread.
+The backend immediately fences affected selections (or temporarily gates
+admission if the callback identity is not yet associated), then services a
+bounded native notification inbox on the actual main loop. While such
+reconciliation is pending, the existing nonauthoritative inventory and
+reconciliation-pending failures apply; synchronous Create, Refresh and Open
+do not block on an action waiting for the calling main thread. Actual main
+may service the bounded native inbox inline during explicit Refresh or
+context creation; no nested event pump. On macOS 15+, calling
+`MidiContext.Refresh()` on the actual OS main thread also takes a fresh
+observation of the Apple UMP manager cache. Off-main Refresh normally uses
+the copied mirror; if the mirror is invalid, it requests one main-loop
+recovery and reports HistoryLost until it can be retried. No caller action
+or dispatcher is retained. After genuine observer history loss, a
+trustworthy fresh baseline and explicit context Refresh are required.
+Disposing the context and creating a new one (on main for metadata
+recovery if needed) is also a fresh context baseline; the process anchor
+remains resident. Neither operation can force an OS/provider to publish
+metadata it has withheld. When a whole-list scan was unstable and its
+prior history cannot be established, explicit Refresh abandons that
+uncertain history (Invalidated) and attempts a new baseline (Recovered);
+it does not have to wait for a notification which may never arrive.
+On Linux and Windows process preparation is a no-op with respect to native
+infrastructure; ordinary context creation needs no preparation. ABI/load
+preflight may still fail. Use matching native/managed versions; independent
+native images/versions in one process are not guaranteed to cooperate.
+
+Future Heresy integration must verify its actual initialization order, including
+dependencies, and explicitly prepare before independent CoreMIDI access.
+
 ## Consumer example
 
     using DQD.MIDI;
+    // At application startup: on macOS affirm first/exclusive CoreMIDI use.
+    var preparation = MidiContext.TryInitializeProcess(dispatchToMainThread: PostToHostMain);
+    if (!preparation.IsInitialized)
+    {
+        // Optional feature: inspect preparation.Error?.Diagnostic.
+        return;
+    }
     var result = MidiContext.TryCreate();
     if (result.Context is not { } midi)
     {
@@ -43,6 +112,15 @@ it. No native call is made merely by loading the assembly.
         }
     }
 
+Here `PostToHostMain(Action)` is supplied by the host, not by DQD.MIDI:
+use the host's actual main-thread dispatcher, not an arbitrary managed
+synchronization context. In a headless macOS application, start on the
+native main thread, enqueue actions to a thread-safe queue, and service
+the queue and CoreFoundation native main loop there; run the consumer
+above on a separate thread. See the executable test host in
+[tests/macos/Program.cs](../tests/macos/Program.cs). The library owns
+neither the host loop nor a permanent managed callback.
+
 For an explicitly selected output, use midi.OpenOutput(selectedOutput)
 and output.Send(new MidiMessage(0xc0, 42)) to send exactly C0 2A in group 0.
 Success is native acceptance only. No synthetic traffic occurs on open,
@@ -62,8 +140,15 @@ the actual chosen descriptor, never reconstruct from labels/group. Different
 contexts never share a token. Group addressability (native encoding ability)
 and confirmed supported/unsupported masks are separate. Bits absent from
 both support masks are unknown. A known empty set has all 16 unsupported
-bits; it is not unknown. Addressable unknown group may be attempted without
-implying support; open success does not revise capability knowledge.
+bits; it is not unknown. On macOS the native endpoint list controls
+addressability and presence; the UMP manager supplies additional group
+knowledge only. Cache-only removal or changed masks fence the affected
+groups, not unrelated routes; absent or stale association is Unknown.
+Provider state changes that are neither reported nor reflected in readable
+metadata cannot be detected. The app can request Refresh on actual main,
+then select/open afresh; a successful native send/open does not prove
+physical delivery or current function-block support. Addressable
+unknown group may be attempted without implying support; open success does not revise capability knowledge.
 Group zero is default, not fallback; if unavailable, reject. Out-of-range
 group, foreign descriptor, wrong direction and invalid message are argument
 errors (invalid default message rejected on Send). A known unsupported or
@@ -95,7 +180,19 @@ take a fresh snapshot. Refresh does not drain/reset history. In particular
 remove/readd at same native key creates two ordered records even if Refresh
 sees only replacement. Enumeration reorder isn't loss. Initialization does
 not return until subscribe-before-snapshot reconciliation establishes an
-authoritative inventory (possibly empty).
+authoritative inventory (possibly empty). On macOS a hard property
+query failure for an enumerated individual ref excludes that ref from
+the observed eligible inventory, even if the endpoint disappears between
+enumeration and lookup. Other independently validated entries remain
+authoritative; the optional MidiInventory.Diagnostic reports a nonfatal
+omission in such a snapshot. Already-observed matching selections are
+retired, with the native diagnostic on affected routes; a subsequently
+usable exact ref gets a fresh selection. A changed parent or definite
+observed disappearance without a matching notice similarly retires the
+exact observation. A wholly unstable enumeration, ambiguous setup-only
+history without concrete differences, observer overflow and unassociated
+history corruption still fail closed. No attempt is made to preserve
+continuity that the provider did not actually disclose.
 
 On history loss all affected routes and observations are fenced at ingress.
 The reference ABI invalidates the entire context conservatively. Inventory
