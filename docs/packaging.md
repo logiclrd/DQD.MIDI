@@ -78,7 +78,7 @@ Ordinary PR and no-input dispatch qualification derives VERSION as
 `0.0.0-q1.RUN_ID.RUN_ATTEMPT.gSHA12`. All jobs check out the explicit PR
 head SHA (not synthetic merge commit) or dispatch SHA. Artifacts use
 `q1-native-BUILD_ID-RID`, `q1-candidate-BUILD_ID`,
-`q1-consumer-BUILD_ID-RUNNER`, `q1-consumer-log-BUILD_ID-RUNNER`.
+`q1-consumer-BUILD_ID-RUNNER-attempt-N`, `q1-consumer-log-BUILD_ID-RUNNER-attempt-N`.
 No stable version is selected by default.
 
 ## Stable 1.0.0 candidate
@@ -97,9 +97,12 @@ gh workflow run package-qualification.yml --repo logiclrd/DQD.MIDI \
 
 SHA is the exact reviewed branch head; the gate rejects mismatches, other
 versions, actors, repository/refs and non-dispatch events. Leave both fields
-blank for ordinary qualification. Re-run **all** jobs for a new attempt, or
-make a fresh explicit dispatch; partial reruns reject the old build identity.
-No artifacts carried across attempts. Every consumer sees the same candidate
+blank for ordinary qualification. Partial reruns retain the identity job's logical
+build ID and may complete missing artifacts or retry consumers. A full rerun
+creates a new logical build ID. Native and candidate artifact names remain
+immutable: if a retry would replace an already uploaded native or candidate,
+start a full rerun instead. Consumer evidence is named by execution attempt.
+Every consumer sees the same candidate
 identity and bytes, verified via manifest and cache/deployment hashes. Stable
 assembly version must be 1.0.0.0 and informational version includes the source.
 No tag is required for build; Arc Direction tags the exact built SHA later.
