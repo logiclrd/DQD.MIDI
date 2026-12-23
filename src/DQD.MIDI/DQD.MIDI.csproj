@@ -1,25 +1,32 @@
 <Project Sdk="Microsoft.NET.Sdk">
+
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <PropertyGroup>
     <PackageId>DQD.MIDI</PackageId>
     <Title>DQD.MIDI — MIDI 1.0 device transport</Title>
-    <Description>Headless, pull-based MIDI 1.0 input and output for .NET on Windows, Linux and macOS.</Description>
-    <Authors>Jonathan Gilbert (logiclrd)</Authors>
-    <PackageProjectUrl>https://github.com/logiclrd/DQD.MIDI</PackageProjectUrl>
+    <Description>.NET library abstracting MIDI 1.0 input and output across Windows, Linux and macOS.</Description>
+    <Authors>logiclrd</Authors>
+    <RepositoryUrl>https://github.com/logiclrd/DQD.MIDI</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
     <PackageTags>midi;audio;transport;cross-platform</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <RepositoryUrl>https://github.com/logiclrd/DQD.MIDI</RepositoryUrl>
-    <RepositoryType>git</RepositoryType>
+  </PropertyGroup>
+
+  <PropertyGroup>
     <IsPackable>true</IsPackable>
     <GeneratePackageOnBuild>false</GeneratePackageOnBuild>
     <Version Condition="'$(DqdPackageVersion)' != ''">$(DqdPackageVersion)</Version>
     <RepositoryCommit Condition="'$(DqdSourceCommit)' != ''">$(DqdSourceCommit)</RepositoryCommit>
     <DqdPython Condition="'$(DqdPython)' == ''">python</DqdPython>
   </PropertyGroup>
+  
   <ItemGroup>
     <InternalsVisibleTo Include="DQD.MIDI.Tests" />
     <None Include="../../README.md" Pack="true" PackagePath="/" />
@@ -28,6 +35,7 @@
     <None Include="$(DqdAssetRoot)/runtimes/**/*" Condition="'$(DqdAssetRoot)' != ''"
           Pack="true" PackagePath="runtimes/" />
   </ItemGroup>
+  
   <Target Name="RequireValidatedProductionAssets" BeforeTargets="GenerateNuspec">
     <Error Condition="'$(DqdAssetRoot)' == '' Or '$(DqdPackageVersion)' == '' Or '$(DqdSourceCommit)' == '' Or '$(DqdBuildId)' == ''"
            Text="DQD.MIDI pack requires complete validated production staging: use build/package.py pack (asset root, candidate version, source commit and build ID)." />
