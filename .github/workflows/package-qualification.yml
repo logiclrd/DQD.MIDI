@@ -58,11 +58,16 @@ jobs:
       BUILD_ID: ${{ needs.identity.outputs.build }}
       RID: ${{ matrix.rid }}
     steps:
-      - name: Require a coherent workflow attempt (rerun all jobs, never a subset)
+      - name: Verify logical build identity belongs to this run
         shell: bash
         env:
           BUILD_ID: ${{ needs.identity.outputs.build }}
-        run: test "$BUILD_ID" = "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+        run: |
+          set -e
+          [[ "$BUILD_ID" =~ ^[0-9]+\.[1-9][0-9]*$ ]]
+          test "${BUILD_ID%.*}" = "$GITHUB_RUN_ID"
+          test "${BUILD_ID##*.}" -le "$GITHUB_RUN_ATTEMPT"
+          printf 'Logical build %s; executing attempt %s\n' "$BUILD_ID" "$GITHUB_RUN_ATTEMPT"
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.identity.outputs.source }}
@@ -89,11 +94,16 @@ jobs:
       SOURCE: ${{ needs.identity.outputs.source }}
       BUILD_ID: ${{ needs.identity.outputs.build }}
     steps:
-      - name: Require a coherent workflow attempt (rerun all jobs, never a subset)
+      - name: Verify logical build identity belongs to this run
         shell: bash
         env:
           BUILD_ID: ${{ needs.identity.outputs.build }}
-        run: test "$BUILD_ID" = "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+        run: |
+          set -e
+          [[ "$BUILD_ID" =~ ^[0-9]+\.[1-9][0-9]*$ ]]
+          test "${BUILD_ID%.*}" = "$GITHUB_RUN_ID"
+          test "${BUILD_ID##*.}" -le "$GITHUB_RUN_ATTEMPT"
+          printf 'Logical build %s; executing attempt %s\n' "$BUILD_ID" "$GITHUB_RUN_ATTEMPT"
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.identity.outputs.source }}
@@ -150,11 +160,16 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     steps:
-      - name: Require a coherent workflow attempt (rerun all jobs, never a subset)
+      - name: Verify logical build identity belongs to this run
         shell: bash
         env:
           BUILD_ID: ${{ needs.identity.outputs.build }}
-        run: test "$BUILD_ID" = "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
+        run: |
+          set -e
+          [[ "$BUILD_ID" =~ ^[0-9]+\.[1-9][0-9]*$ ]]
+          test "${BUILD_ID%.*}" = "$GITHUB_RUN_ID"
+          test "${BUILD_ID##*.}" -le "$GITHUB_RUN_ATTEMPT"
+          printf 'Logical build %s; executing attempt %s\n' "$BUILD_ID" "$GITHUB_RUN_ATTEMPT"
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.identity.outputs.source }}
@@ -184,13 +199,13 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ${{ needs.identity.outputs.prefix }}-consumer-log-${{ needs.identity.outputs.build }}-${{ matrix.runner }}
+          name: ${{ needs.identity.outputs.prefix }}-consumer-log-${{ needs.identity.outputs.build }}-${{ matrix.runner }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/package-consumer.log
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: ${{ needs.identity.outputs.prefix }}-consumer-${{ needs.identity.outputs.build }}-${{ matrix.runner }}
+          name: ${{ needs.identity.outputs.prefix }}-consumer-${{ needs.identity.outputs.build }}-${{ matrix.runner }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/consumer/
           if-no-files-found: error
           retention-days: 30
