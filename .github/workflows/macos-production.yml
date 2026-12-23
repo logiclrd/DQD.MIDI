@@ -80,3 +80,8 @@ jobs:
       # providers, not required tests. The accepted provider limitations are
       # documented; actual discovery and actual endpoint notices are required
       # above and their failures still fail CI.
+      - name: Bounded independent initial CoreMIDI client race probe
+        if: always() && !cancelled()
+        run: |
+          python3 tests/macos/client_start_race_tests.py
+          python3 tests/macos/client_start_race.py build-macos/client_start_race --cycles 80 --seconds 90

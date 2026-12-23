@@ -91,7 +91,11 @@ int main(){
     if(!pthread_main_np())return 2;
     @autoreleasepool {
         MIDIClientRef client=0;
-        if(!check(MIDIClientCreateWithBlock(CFSTR("DQD B3 independent fixture"),&client,nullptr),"client-create"))return 1;
+        if(auto rc=MIDIClientCreateWithBlock(CFSTR("DQD B3 independent fixture"),&client,nullptr)){
+            std::cout<<"ERR phase=initial-client operation=MIDIClientCreateWithBlock domain=OSStatus code="
+                <<rc<<" diagnostic=independent fixture initial client creation"<<std::endl;
+            return 1;
+        }
         std::array<Pair,4> pairs{};
 #ifdef DM_PEER_METADATA
         // ARC owns these test-only mutable objects; actions always on main.

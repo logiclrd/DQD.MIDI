@@ -717,3 +717,55 @@ older-OS breadth, uninducible native faults and nonobservable provider
 history remain explicit deferrals. User needs no further hardware or
 function-block mutation tests. Current expanded controlled/actual
 qualification is automated; macOS build/execution awaits hosted CI.
+
+## Initial CoreMIDI client activation: OSStatus -304 (investigation)
+
+At `e72cebab5274c6d41d9fbe995dff5f6982502fd6`, the
+[26 Intel cross-process observer](https://github.com/logiclrd/DQD.MIDI/actions/runs/51203389205/job/158151793056)
+failed before READY with `ERROR preparation -304`. This fixture has
+no initialization hook; in the anchor the only OSStatus-valued failure
+in this preparation path is the first `MIDIClientCreateWithBlock`.
+The old fixture omitted the error domain and diagnostic text, so these
+are now printed explicitly. Ordinary activation failure is still
+retained; no production retry or CI success waiver has been added.
+
+The [coremidi-rs validation notes](https://docs.rs/coremidi-rs/latest/coremidi/)
+describe a last-client/MIDIServer-exit race and persistent same-process
+-304. This is a useful independent hypothesis, not yet a reproduced
+DQD.MIDI recovery result or proof of the native cause. A bounded
+independent raw native probe deliberately holds and terminates the
+last *test* client and arms a new process before release, varying
+overlap and delays after process exit. It creates block clients on an
+owner thread with a CFRunLoop, and never loads the product, creates
+endpoints, kills MIDIServer, or disposes/recreates a successful client.
+An external CoreMIDI client may prevent the actual last-client race.
+On a zero-handle initial -304 only, it tries again in that **same
+process**, after 25, 50, 100, 200, 400 and 800 ms. Other statuses, an
+ambiguous nonzero handle on failure, and a zero handle on success fail
+without further attempts. It prints operation, OSStatus code, client
+handle, attempt index, elapsed time and PID. Exhaustion is followed
+by exactly one separate fresh-process control (after 800 ms settling);
+the control must succeed on its first call. This is characterization,
+not an ordinary qualification test made to pass by retrying.
+
+Run on an isolated Mac (no other MIDI applications needed):
+
+```sh
+cmake -S native/macos -B build-macos -DCMAKE_BUILD_TYPE=Release
+cmake --build build-macos --config Release --target client_start_race client_start_retry_tests
+build-macos/client_start_retry_tests
+python3 tests/macos/client_start_race_tests.py
+python3 tests/macos/client_start_race.py build-macos/client_start_race --cycles 80 --seconds 90
+```
+
+The probe runs in hosted macOS qualification too. Results distinguish
+`OBSERVED_INLINE_RECOVERY`, `OBSERVED_INLINE_EXHAUSTION_FRESH_PROCESS_SUCCESS`,
+and `NO_REPRODUCTION` (not evidence of recovery). A different error,
+timeout or failed fresh control is a real diagnostic failure. No
+recovery policy is selected until we obtain actual provider evidence.
+If inline recovery is demonstrated, restrict a production retry to
+initial zero-handle -304 only, with a bounded schedule. If it is not
+possible but a fresh process works, preserve the production error and
+permit one subprocess restart only on the exact diagnosed initial
+activation failure. Do not retry later failures, unrelated errors or
+exhausted harness attempts to hide failures.

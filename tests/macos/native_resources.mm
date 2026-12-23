@@ -19,7 +19,7 @@ void dump_trace() noexcept {
 }
 #define CHECK(x) do{++assertions;if(!(x)){std::fprintf(stderr,"resource test line %d: %s\n",__LINE__,#x);dump_trace();std::abort();}}while(0)
 void check_ok(dm_status value,const dm_error& error,const char* operation,int line) {
-    if(value!=DM_OK)std::fprintf(stderr,"resource operation line=%d %s status=%d native=%lld %.*s\n",line,operation,value,static_cast<long long>(error.code),int(error.length),reinterpret_cast<const char*>(error.text));
+    if(value!=DM_OK)std::fprintf(stderr,"resource operation line=%d %s status=%d domain=%u native=%lld %.*s\n",line,operation,value,error.domain,static_cast<long long>(error.code),int(error.length),reinterpret_cast<const char*>(error.text));
     CHECK(value==DM_OK);
 }
 #define ok(value,error) check_ok((value),(error),#value,__LINE__)

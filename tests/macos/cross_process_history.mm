@@ -53,7 +53,11 @@ bool listed(MIDIEndpointRef ref,bool input) {
 extern "C" DM_EXPORT int cross_process_history(const void* image) {
     dm_error e{};
     if(prepare_process({notify,nullptr,nullptr},image,&e)!=DM_OK){
-        std::cout<<"ERROR preparation "<<e.code<<std::endl;return 1;
+        std::cout<<"ERROR phase=initial-preparation operation=prepare_process domain="
+            <<(e.domain==DM_DOMAIN_OSSTATUS?"OSStatus":"non-OSStatus")
+            <<" domain_id="<<e.domain<<" code="<<e.code<<" diagnostic="
+            <<std::string(reinterpret_cast<const char*>(e.text),e.length)<<std::endl;
+        return 1;
     }
     Anchor* anchor=nullptr;
     if(require_process(&anchor,&e)!=DM_OK)return 1;

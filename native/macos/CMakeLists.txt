@@ -67,3 +67,11 @@ target_compile_definitions(cross_process_observer PRIVATE DM_BUILD=1)
 target_compile_options(cross_process_observer PRIVATE -fblocks)
 target_link_libraries(cross_process_observer PRIVATE "${COREMIDI}" "${COREFOUNDATION}" "${FOUNDATION}" Threads::Threads)
 add_executable(cross_process_loader ../../tests/macos/cross_process_loader.cpp)
+
+# Diagnostic only: characterize initial MIDIServer activation in independent processes.
+add_executable(client_start_race ../../tests/macos/client_start_race.mm)
+target_compile_options(client_start_race PRIVATE -fblocks)
+target_link_libraries(client_start_race PRIVATE "${COREMIDI}" "${COREFOUNDATION}" "${FOUNDATION}" Threads::Threads)
+add_executable(client_start_retry_tests ../../tests/macos/client_start_retry_tests.cpp)
+add_test(NAME client_start_experimental_policy COMMAND client_start_retry_tests)
+set_tests_properties(client_start_experimental_policy PROPERTIES TIMEOUT 15)
