@@ -23,8 +23,9 @@
     <InternalsVisibleTo Include="DQD.MIDI.Tests" />
     <None Include="../../README.md" Pack="true" PackagePath="/" />
     <None Include="../../LICENSE.md" Pack="true" PackagePath="/" />
+    <!-- NuGet appends the glob's RecursiveDir and file name to this directory. -->
     <None Include="$(DqdAssetRoot)/runtimes/**/*" Condition="'$(DqdAssetRoot)' != ''"
-          Pack="true" PackagePath="runtimes/%(RecursiveDir)" />
+          Pack="true" PackagePath="runtimes/" />
   </ItemGroup>
   <Target Name="RequireValidatedProductionAssets" BeforeTargets="GenerateNuspec">
     <Error Condition="'$(DqdAssetRoot)' == '' Or '$(DqdPackageVersion)' == '' Or '$(DqdSourceCommit)' == '' Or '$(DqdBuildId)' == ''"

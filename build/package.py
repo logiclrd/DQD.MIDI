@@ -211,7 +211,10 @@ def verify_package(package, stage, version, sha, build_id):
         expected = {relative(rid) for rid in RIDS} | {"lib/net10.0/DQD.MIDI.dll",
                     "README.md", "LICENSE.md", "DQD.MIDI.nuspec", "_rels/.rels", "[Content_Types].xml"}
         extra = {n for n in payload if re.fullmatch(r"package/services/metadata/core-properties/[^/]+\.psmdcp", n)}
-        require(len(extra) == 1 and payload == expected | extra, f"Unexpected package files: {payload ^ (expected | extra)}")
+        require(len(extra) == 1 and payload == expected | extra,
+                f"Package contents mismatch: missing={sorted(expected - payload)}, "
+                f"unexpected={sorted(payload - (expected | extra))}, "
+                f"core-properties entries={sorted(extra)} (expected exactly one)")
         for rid in RIDS:
             data = z.read(relative(rid))
             require(digest(data) == manifests[rid]["sha256"], f"{rid}: packaged hash mismatch")
