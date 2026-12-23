@@ -1,0 +1,153 @@
+name: Q1 production package and independent consumers
+on:
+  pull_request:
+    paths: ['src/**', 'native/**', 'tests/**', 'tools/**', 'build/**', 'README.md', 'LICENSE.md', 'Directory.Build.props', '.github/workflows/package-qualification.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  identity:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.id.outputs.version }}
+      source: ${{ steps.id.outputs.source }}
+      build: ${{ steps.id.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          # Exact PR head, not synthetic merge SHA; all jobs checkout this SHA.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - id: id
+        shell: bash
+        run: |
+          sha=$(git rev-parse HEAD)
+          printf 'version=0.0.0-q1.%s.%s.g%s\nsource=%s\nbuild=%s.%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "${sha:0:12}" "$sha" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+  native:
+    needs: identity
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, rid: linux-x64 }
+          - { runner: ubuntu-24.04-arm, rid: linux-arm64 }
+          - { runner: windows-2025, rid: win-x64 }
+          - { runner: windows-11-arm, rid: win-arm64 }
+          - { runner: macos-15-intel, rid: osx-x64 }
+          - { runner: macos-15, rid: osx-arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.identity.outputs.version }}
+      SOURCE: ${{ needs.identity.outputs.source }}
+      BUILD_ID: ${{ needs.identity.outputs.build }}
+      RID: ${{ matrix.rid }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.identity.outputs.source }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - if: startsWith(matrix.rid, 'linux-')
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev cmake g++ binutils
+      - name: Release native build, architecture, linkage and production bootstrap
+        shell: bash
+        run: python build/package.py native "$RUNNER_TEMP/stage" "$VERSION" "$SOURCE" "$BUILD_ID" --rid "$RID" --work "$RUNNER_TEMP/native"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: q1-native-${{ needs.identity.outputs.build }}-${{ matrix.rid }}
+          path: ${{ runner.temp }}/stage/
+          if-no-files-found: error
+  pack:
+    needs: [identity, native]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.identity.outputs.version }}
+      SOURCE: ${{ needs.identity.outputs.source }}
+      BUILD_ID: ${{ needs.identity.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.identity.outputs.source }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: q1-native-${{ needs.identity.outputs.build }}-*
+          path: ${{ runner.temp }}/stage
+          merge-multiple: true
+      - name: Verify matched stage and reject incomplete/inconsistent direct pack
+        shell: bash
+        run: |
+          dotnet --info
+          python build/package.py validate "$RUNNER_TEMP/stage" "$VERSION" "$SOURCE" "$BUILD_ID"
+          python build/stage_negative.py "$RUNNER_TEMP/stage" "$VERSION" "$SOURCE" "$BUILD_ID"
+      - name: Pack and inspect actual candidate package
+        shell: bash
+        run: python build/package.py pack "$RUNNER_TEMP/stage" "$VERSION" "$SOURCE" "$BUILD_ID" --output "$RUNNER_TEMP/candidate"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: q1-candidate-${{ needs.identity.outputs.build }}
+          path: ${{ runner.temp }}/candidate/
+          if-no-files-found: error
+          retention-days: 30
+  consumer:
+    needs: [identity, pack]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, rid: linux-x64 }
+          - { runner: ubuntu-24.04-arm, rid: linux-arm64 }
+          - { runner: windows-2025, rid: win-x64 }
+          - { runner: windows-11-arm, rid: win-arm64 }
+          - { runner: macos-15-intel, rid: osx-x64 }
+          - { runner: macos-15, rid: osx-arm64 }
+          - { runner: macos-26-intel, rid: osx-x64 }
+          - { runner: macos-26, rid: osx-arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.identity.outputs.source }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/download-artifact@v4
+        with:
+          name: q1-candidate-${{ needs.identity.outputs.build }}
+          path: ${{ runner.temp }}/candidate
+      - if: startsWith(matrix.rid, 'linux-')
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev cmake g++ binutils
+      - name: Independently restore, publish, run and exercise packaged transport
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet --info
+          python build/consumer.py "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/consumer" 2>&1 | tee "$RUNNER_TEMP/package-consumer.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: q1-consumer-log-${{ needs.identity.outputs.build }}-${{ matrix.runner }}
+          path: ${{ runner.temp }}/package-consumer.log
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: q1-consumer-${{ needs.identity.outputs.build }}-${{ matrix.runner }}
+          path: ${{ runner.temp }}/consumer/
+          if-no-files-found: error
+          retention-days: 30

@@ -3,12 +3,12 @@
 This is the neutral contract, not a release. Linux production integration is
 described in [Linux backend](backends/linux.md); platform qualification is separate.
 The sole managed project targets net10.0. The logical library name is
-DQD.MIDI.Native; the runtime resolves it normally. Eventual native assets
+DQD.MIDI.Native; the runtime resolves it normally. Packaged native assets
 are runtimes/{win,linux,osx}-{x64,arm64}/native/ with conventional
 .dll, lib*.so or lib*.dylib names; no caller resolver or UI framework dependency.
 DQD.ForkPTY uses ordinary resolution and RID asset packaging; unlike its
 platform-specific interop classes, this project uses one neutral class.
-The project intentionally cannot pack until production assets exist. The
+Packing requires a complete validated six-RID production stage (see [packaging](packaging.md)). The
 test-only native table advertises a test flag; public initialization refuses
 it. No native call is made merely by loading the assembly.
 

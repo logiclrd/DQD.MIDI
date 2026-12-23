@@ -9,8 +9,7 @@ linker version script. Neutral net10.0 managed consumers use ordinary
 runtime resolution. Consumers require the dynamic libasound.so.2 runtime
 and access to the classic ALSA sequencer (normally /dev/snd/seq); neither an
 audio device nor display, developer toolchain or application UI is required.
-No native initialization on managed assembly load. NuGet packing remains
-disabled pending other production assets and Q1. Ubuntu 24.04 x64/arm64
+No native initialization on managed assembly load. NuGet packing requires all six production assets (see [packaging](../packaging.md)). Ubuntu 24.04 x64/arm64
 are provisional build targets, not a minimum supported OS or proof of
 compatibility with older glibc, libstdc++, ALSA or kernel combinations.
 

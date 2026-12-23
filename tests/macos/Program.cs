@@ -144,12 +144,19 @@ internal static class Program
         byte[][] messages=[[0x80,0,127],[0x9f,127,0],[0xa0,12,64],[0xbf,127,0],[0xc0,0],[0xcf,127],[0xd0,127],[0xef,1,64],[0xe0,127,127],[0x90,60,1],[0x90,60,1]];
         var before=Stopwatch.GetTimestamp();
         peer.Emit(0,messages.Select(b=>Word(3,b)).ToArray());
+#if PACKAGE_CONSUMER
+        Thread.Sleep(150);
+        long delayedRead = Stopwatch.GetTimestamp();
+#endif
         ulong sequence=0;
         foreach(var bytes in messages){
             var received=Read(g3);var copy=Read(duplicate);
             Check(received.Message==MidiMessage.FromBytes(bytes)&&copy.Message==received.Message,"exact input bytes");
             Check(received.Sequence==++sequence&&received.Group==3&&received.Generation==g3.Generation,"group, sequence, generation");
             Check(received.Timestamp>=before&&received.Timestamp<=Stopwatch.GetTimestamp(),"native ingress Stopwatch bounds");
+#if PACKAGE_CONSUMER
+            Check(received.Timestamp < delayedRead, "timestamp captured before delayed consumer drain");
+#endif
         }
         peer.Emit(0,Word(0,messages[0]),Word(15,messages[1]));
         Check(Read(g0).Message==MidiMessage.FromBytes(messages[0])&&Read(g15).Message==MidiMessage.FromBytes(messages[1]),"distinct nonzero/zero groups");
@@ -184,6 +191,11 @@ internal static class Program
         if(replacement.Source==a.Source||replacement.Dest==a.Dest)
             Console.WriteLine("OBSERVED actual ref reuse; inspect native retarget characterization separately");
         DrainChanges(c);DrainChanges(independent);
+#if PACKAGE_CONSUMER
+        using var resourceProcess = Process.GetCurrentProcess();
+        var trafficCpu = resourceProcess.TotalProcessorTime;
+        var trafficWall = Stopwatch.StartNew();
+#endif
         for(int i=0;i<100;++i){
             using var input=c.OpenInput(fresh,3);
             using var output=c.OpenOutput(Get(c,MidiDirection.Output,replacement.Dest),3);
@@ -194,6 +206,9 @@ internal static class Program
             output.Dispose();
         }
         Console.WriteLine("B3-T7: 100 actual close/reopen cycles, 200 opens");
+#if PACKAGE_CONSUMER
+        Console.WriteLine($"Packaged traffic cycles: wall={trafficWall.Elapsed.TotalMilliseconds:F1}ms CPU={(resourceProcess.TotalProcessorTime-trafficCpu).TotalMilliseconds:F1}ms");
+#endif
         using var overloaded=c.OpenInput(fresh,3);
         var burst=string.Join(" ",Enumerable.Repeat(Word(3,messages[0]).ToString("X8"),32));
         peer.Command("burst 0 48 "+burst);
@@ -202,6 +217,22 @@ internal static class Program
         peer.Command("drop 0");Removed(c,replacement.Source,replacement.Dest);Removed(independent,replacement.Source,replacement.Dest);
         peer.Command("drop 1");Removed(c,b.Source,b.Dest);Removed(independent,b.Source,b.Dest);
         Console.WriteLine("B3-T6/T8: removal/replacement, actual capture overload");
+#if PACKAGE_CONSUMER
+        DrainChanges(c);
+        using var idle = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+        var idleCpu = resourceProcess.TotalProcessorTime;
+        var idleWall = Stopwatch.StartNew();
+        int wakes = 0;
+        try {
+            while(!idle.IsCancellationRequested) {
+                var observed = c.ActivityVersion;
+                DrainChanges(c);
+                c.WaitForActivity(observed,idle.Token);
+                wakes++;
+            }
+        } catch(OperationCanceledException) when(idle.IsCancellationRequested) {}
+        Console.WriteLine($"Packaged idle: wall={idleWall.Elapsed.TotalMilliseconds:F1}ms CPU={(resourceProcess.TotalProcessorTime-idleCpu).TotalMilliseconds:F1}ms completed waits={wakes}");
+#endif
         _=otherDest;
     }
     private static void OfflineSuite(Peer peer)
@@ -576,6 +607,7 @@ internal static class Program
         Volatile.Read(ref late)?.Invoke();
         Check(!MidiContext.TryInitializeProcess(Post).IsInitialized&&!MidiContext.TryCreate().IsAvailable,"late/failed work cannot restore readiness");
     }
+#if !PACKAGE_CONSUMER
     private sealed class CollectibleConsumer : AssemblyLoadContext
     {
         internal CollectibleConsumer():base(isCollectible:true){}
@@ -616,6 +648,7 @@ internal static class Program
         Check(MidiContext.TryInitializeProcess(_=>throw new Exception("already prepared by unloaded consumer")).IsInitialized,"same native image remains prepared across ALC unload");
         using var fresh=Context();Check(fresh.GetInventory().IsAuthoritative,"ordinary native context after collectible unload");
     }
+#endif
     public static int Main(string[] args)
     {
         Console.WriteLine($"OS={RuntimeInformation.OSDescription}; process={RuntimeInformation.ProcessArchitecture}; runtime={RuntimeInformation.FrameworkDescription}; Stopwatch={Stopwatch.Frequency}");
@@ -624,8 +657,11 @@ internal static class Program
         mainMode=Marshal.ReadIntPtr(NativeLibrary.GetExport(cf,"kCFRunLoopDefaultMode"));
         Missing();
         string mode=args.Length>1?args[1]:"main";
+#if !PACKAGE_CONSUMER
         if(mode=="collectible")CollectibleSuite();
-        else if(mode is "wrong-thread" or "throw" or "late" or "throw-after-post"){
+        else
+#endif
+        if(mode is "wrong-thread" or "throw" or "late" or "throw-after-post"){
             if(OperatingSystem.IsMacOSVersionAtLeast(15))DispatchFailureSuite(mode);
             else Console.WriteLine("metadata API unavailable on older runtime; dispatcher failure not applicable");
         }else{
