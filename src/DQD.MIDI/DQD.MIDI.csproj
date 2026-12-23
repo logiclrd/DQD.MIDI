@@ -8,6 +8,7 @@
     <Title>DQD.MIDI — MIDI 1.0 device transport</Title>
     <Description>Headless, pull-based MIDI 1.0 input and output for .NET on Windows, Linux and macOS.</Description>
     <Authors>Jonathan Gilbert (logiclrd)</Authors>
+    <PackageProjectUrl>https://github.com/logiclrd/DQD.MIDI</PackageProjectUrl>
     <PackageTags>midi;audio;transport;cross-platform</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
@@ -36,3 +37,4 @@
     <Exec Command="&quot;$(DqdPython)&quot; &quot;$(MSBuildProjectDirectory)/../../build/package.py&quot; validate &quot;$(DqdAssetRoot)&quot; &quot;$(DqdPackageVersion)&quot; &quot;$(DqdSourceCommit)&quot; &quot;$(DqdBuildId)&quot;" />
   </Target>
 </Project>
+

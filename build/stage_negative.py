@@ -1,4 +1,5 @@
 """Assert actual MSBuild pack gate refuses absent and inconsistent staging."""
+import json
 import shutil
 import subprocess
 import sys
@@ -32,5 +33,10 @@ with tempfile.TemporaryDirectory(prefix="dqd-pack-rejection-") as temp:
     refuse("wrong-native", copy, "hash mismatch")
     shutil.copyfile(stage / relative("linux-arm64"), binary)
     manifest = copy/"manifests/linux-arm64.json"
-    manifest.write_text(manifest.read_text().replace(sha, "0"*40))
-    refuse("stale-source", copy, "mismatched provenance")
+    original = json.loads(manifest.read_text())
+    for name, key, value in (("stale-source", "source", "0"*40),
+                             ("cross-build", "build_id", "unrelated-build"),
+                             ("wrong-version", "version", "9.9.9")):
+        manifest.write_text(json.dumps(dict(original, **{key: value})))
+        refuse(name, copy, "mismatched provenance")
+

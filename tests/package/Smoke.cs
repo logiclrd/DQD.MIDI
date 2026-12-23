@@ -168,7 +168,9 @@ internal static class Smoke
         var assembly = Assembly.Load("DQD.MIDI");
         var version = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
         Console.WriteLine($"Managed={assembly.Location}; version={version}");
-        Check(version is not null && version.Split('+')[0] == args[0], "candidate managed version");
+        Check(version == args[0] + "+" + args[3], "candidate managed version and source revision");
+        if (args[0] == "1.0.0")
+            Check(assembly.GetName().Version == new Version(1, 0, 0, 0), "stable assembly version");
         Check(!NativeLoaded(), "managed assembly load does not load native backend");
         var mode = args.Length > 1 ? args[1] : "positive";
         var runtimePath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(RuntimeEnvironment.GetRuntimeDirectory()));
@@ -180,3 +182,4 @@ internal static class Smoke
         return host.Run(() => Run(host, mode));
     }
 }
+

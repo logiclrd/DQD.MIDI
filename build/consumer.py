@@ -123,13 +123,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("feed", type=lambda x: Path(x).resolve())
     parser.add_argument("output", type=lambda x: Path(x).resolve())
+    parser.add_argument("--expected-identity", nargs=3, metavar=("VERSION", "SOURCE", "BUILD"))
     parser.add_argument("--fixture-a")
     parser.add_argument("--fixture-b")
     args = parser.parse_args()
     rid = local_rid()
     record = json.loads((args.feed / "qualification.json").read_text())
     version = record["version"]
+    if args.expected_identity is not None:
+        require([record["version"], record["source"], record["build_id"]] == args.expected_identity,
+                "Candidate identity differs from workflow identity")
+    require(record["configuration"] == "Release" and record["package_id"] == "DQD.MIDI",
+            "Not the production package")
+    require(record["package"] == f"DQD.MIDI.{version}.nupkg", "Unexpected candidate filename")
     package = args.feed / record["package"]
+    require(package.stat().st_size == record["size_bytes"], "Candidate package size mismatch")
     require(digest(package.read_bytes()) == record["sha256"], "Candidate package hash mismatch")
     require(not args.output.exists(), "Use fresh output directory")
     args.output.mkdir(parents=True)
@@ -149,7 +157,7 @@ def main():
         for sc in (False, True):
             label = "self-contained" if sc else "framework-dependent"
             exe = publish(smoke, args.output/label, conf, cache, record, rid, sc)
-            execute([exe, version, "positive", label], cwd, expected="PACKAGE SMOKE positive: PASS")
+            execute([exe, version, "positive", label, record["source"]], cwd, expected="PACKAGE SMOKE positive: PASS")
         exe = publish(diag, args.output/"diagnostic", conf, cache, record, rid, True)
         execute([exe, "--help"], cwd, expected="Usage:")
         execute([exe, "send", "16", "42"], cwd, allow=(2,), expected="Invalid value")
@@ -183,7 +191,7 @@ def main():
             native.unlink()
             if replacement is not None:
                 shutil.copyfile(replacement, native)
-            execute([folder/("PackageSmoke.exe" if rid.startswith("win") else "PackageSmoke"), version, label, "self-contained"],
+            execute([folder/("PackageSmoke.exe" if rid.startswith("win") else "PackageSmoke"), version, label, "self-contained", record["source"]],
                     cwd, expected=f"PACKAGE SMOKE {label}: PASS")
         # Actual independent B suite, recompiled from public consumers with
         # PackageReference. No test flag/resolver (collectible mode excluded).
@@ -223,3 +231,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
