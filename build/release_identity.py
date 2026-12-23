@@ -5,7 +5,7 @@ import subprocess
 
 STABLE_VERSION = "1.0.0"
 RELEASE_REPO = "logiclrd/DQD.MIDI"
-RELEASE_REF = "refs/heads/arc/midi-1-device-transport-release"
+RELEASE_REF = "refs/heads/main"
 OWNER = "logiclrd"
 
 
