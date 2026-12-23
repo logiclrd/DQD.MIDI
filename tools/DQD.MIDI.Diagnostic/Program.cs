@@ -75,17 +75,43 @@ internal static class Program
         }
     }
 
-    private static int Execute(MainHost host, Command cmd, CancellationToken stop)
+    private static (MidiContext Context, MidiInventory Inventory) EstablishInitialInventory(MainHost host)
     {
-        var preparation = MidiContext.TryInitializeProcess(host.Post);
-        if (preparation.Error is { } prepError) return Error(prepError);
         // Ensure initial Mac metadata scan takes place on actual main.
         MidiAvailability? availability = null;
         host.OnMain(() => availability = MidiContext.TryCreate());
-        if (availability!.Error is { } error) return Error(error);
-        using var context = availability.Context ?? throw new InvalidOperationException("No context or diagnostic");
+        if (availability!.Error is { } error) throw error;
+        var context = availability.Context ?? throw new InvalidOperationException("No context or diagnostic");
+        try
+        {
+            var inventory = context.GetInventory();
+            if (!inventory.IsAuthoritative)
+                throw new MidiTransportException(MidiFailure.HistoryLost,
+                    inventory.Diagnostic ?? new("initial inventory", 0, 0, "Observation history lost."));
+            return (context, inventory);
+        }
+        catch
+        {
+            context.Dispose();
+            throw;
+        }
+    }
+
+    private static int Execute(MainHost host, Command cmd, CancellationToken stop)
+    {
+        // Preparation is fail-closed; never retry it after native activation.
+        var preparation = MidiContext.TryInitializeProcess(host.Post);
+        if (preparation.Error is { } prepError) return Error(prepError);
+        // On macOS the delay occurs on the worker, leaving the OS main loop
+        // free to reconcile. No selection or route exists until this succeeds.
+        var initial = StartupRetry.Run(() => EstablishInitialInventory(host), error =>
+        {
+            Console.WriteLine("Initial inventory HistoryLost; retrying with a fresh context.");
+            Diagnostic(error.Diagnostic);
+        }, stop, TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(100));
+        using var context = initial.Context;
+        var inventory = initial.Inventory;
         Console.WriteLine("MIDI available; context created.");
-        var inventory = context.GetInventory();
         Inventory(inventory);
         if (cmd.Name == "list") return inventory.IsAuthoritative ? 0 : 3;
         if (cmd.Name == "watch")

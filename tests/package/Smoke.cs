@@ -41,6 +41,56 @@ internal static class Smoke
         }
     }
 
+    private static void StartupRetryPolicy()
+    {
+        var history = new MidiTransportException(MidiFailure.HistoryLost, new("observer", 1, 10, "reconciliation pending"));
+        var unavailable = new MidiTransportException(MidiFailure.Unavailable, new("initialize", 1, 0, "unavailable"));
+        var budget = TimeSpan.FromSeconds(5);
+        int attempts = 0, reports = 0;
+        int value = StartupRetry.Run(() =>
+        {
+            if (++attempts < 3) throw history;
+            return 42;
+        }, e =>
+        {
+            Check(ReferenceEquals(e, history), "retry reports the exact HistoryLost failure");
+            reports++;
+        }, CancellationToken.None, budget, TimeSpan.Zero);
+        Check(value == 42 && attempts == 3 && reports == 2, "fresh startup retry succeeds");
+
+        void Refuse(MidiTransportException failure, TimeSpan limit)
+        {
+            attempts = reports = 0;
+            try
+            {
+                _ = StartupRetry.Run<int>(() => { attempts++; throw failure; }, _ => reports++,
+                    CancellationToken.None, limit, TimeSpan.Zero);
+                throw new Exception("Expected startup failure");
+            }
+            catch (MidiTransportException e)
+            {
+                Check(ReferenceEquals(e, failure) && attempts == 1 && reports == 0,
+                    "non-history or exhausted startup failure unchanged");
+            }
+        }
+        Refuse(unavailable, budget);
+        Refuse(history, TimeSpan.Zero);
+
+        using var stop = new CancellationTokenSource();
+        attempts = 0;
+        try
+        {
+            _ = StartupRetry.Run<int>(() => { attempts++; throw history; }, _ => stop.Cancel(),
+                stop.Token, budget, TimeSpan.FromMilliseconds(100));
+            throw new Exception("Expected cancellation");
+        }
+        catch (OperationCanceledException)
+        {
+            Check(attempts == 1, "cancellation interrupts retry before another attempt");
+        }
+        Console.WriteLine("Diagnostic initial observation retry policy: PASS");
+    }
+
     private static int Run(MainHost host, string mode)
     {
         if (mode != "positive")
@@ -65,6 +115,7 @@ internal static class Smoke
         }
         else
         {
+            StartupRetryPolicy();
             if (OperatingSystem.IsMacOS())
             {
                 Check(MidiContext.TryCreate().Error?.Failure == MidiFailure.ProcessInitializationRequired, "unprepared macOS");

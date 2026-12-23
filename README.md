@@ -202,7 +202,10 @@ Examples shown with the Unix executable; use the Windows name on Windows:
 
 No argument means list. Output contains runtime/architecture, inventory
 revision/authority and any diagnostic, exact directed display observations,
-and masks plus per-group tri-state knowledge. Watch refreshes explicitly,
+and masks plus per-group tri-state knowledge. After successful process preparation,
+a startup HistoryLost error retries fresh context creation/initial inventory for
+up to a 5-second retry budget, with cancellation and diagnostics; no preparation,
+selected route or send is retried. Watch refreshes explicitly,
 shows ordered revision changes and exits after the requested number of
 seconds or Ctrl+C. Listen/send prompt for an index from the current
 invocation's snapshot. Choose only a known fixture or intentional device

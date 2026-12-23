@@ -143,7 +143,8 @@ def main():
         cwd.mkdir()
         config_file(conf, args.feed)
         diagnostic = ROOT / "tools/DQD.MIDI.Diagnostic"
-        smoke = create_project(work/"smoke", "PackageSmoke", [ROOT/"tests/package/Smoke.cs", diagnostic/"MainHost.cs"], version)
+        smoke = create_project(work/"smoke", "PackageSmoke",
+                               [ROOT/"tests/package/Smoke.cs", diagnostic/"MainHost.cs", diagnostic/"StartupRetry.cs"], version)
         diag = create_project(work/"diagnostic", "DQD.MIDI.Diagnostic", list(diagnostic.glob("*.cs")), version)
         for sc in (False, True):
             label = "self-contained" if sc else "framework-dependent"
