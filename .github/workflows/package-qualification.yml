@@ -1,8 +1,17 @@
-name: Q1 production package and independent consumers
+name: Production package and independent consumers
 on:
   pull_request:
     paths: ['src/**', 'native/**', 'tests/**', 'tools/**', 'build/**', 'README.md', 'LICENSE.md', 'Directory.Build.props', '.github/workflows/package-qualification.yml']
   workflow_dispatch:
+    inputs:
+      release_version:
+        description: 'Stable release candidate version (1.0.0); leave both fields empty for prerelease'
+        type: string
+        required: false
+      expected_source:
+        description: 'Full approved release branch commit SHA; required for stable candidate'
+        type: string
+        required: false
 permissions:
   contents: read
 jobs:
@@ -12,17 +21,23 @@ jobs:
       version: ${{ steps.id.outputs.version }}
       source: ${{ steps.id.outputs.source }}
       build: ${{ steps.id.outputs.build }}
+      prefix: ${{ steps.id.outputs.prefix }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           # Exact PR head, not synthetic merge SHA; all jobs checkout this SHA.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check release identity gate
+        run: python build/release_identity_test.py
       - id: id
-        shell: bash
-        run: |
-          sha=$(git rev-parse HEAD)
-          printf 'version=0.0.0-q1.%s.%s.g%s\nsource=%s\nbuild=%s.%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "${sha:0:12}" "$sha" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          EXPECTED_SOURCE: ${{ inputs.expected_source }}
+        run: python build/release_identity.py
   native:
     needs: identity
     strategy:
@@ -43,6 +58,16 @@ jobs:
       BUILD_ID: ${{ needs.identity.outputs.build }}
       RID: ${{ matrix.rid }}
     steps:
+      - name: Verify logical build identity belongs to this run
+        shell: bash
+        env:
+          BUILD_ID: ${{ needs.identity.outputs.build }}
+        run: |
+          set -e
+          [[ "$BUILD_ID" =~ ^[0-9]+\.[1-9][0-9]*$ ]]
+          test "${BUILD_ID%.*}" = "$GITHUB_RUN_ID"
+          test "${BUILD_ID##*.}" -le "$GITHUB_RUN_ATTEMPT"
+          printf 'Logical build %s; executing attempt %s\n' "$BUILD_ID" "$GITHUB_RUN_ATTEMPT"
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.identity.outputs.source }}
@@ -57,7 +82,7 @@ jobs:
         run: python build/package.py native "$RUNNER_TEMP/stage" "$VERSION" "$SOURCE" "$BUILD_ID" --rid "$RID" --work "$RUNNER_TEMP/native"
       - uses: actions/upload-artifact@v4
         with:
-          name: q1-native-${{ needs.identity.outputs.build }}-${{ matrix.rid }}
+          name: ${{ needs.identity.outputs.prefix }}-native-${{ needs.identity.outputs.build }}-${{ matrix.rid }}
           path: ${{ runner.temp }}/stage/
           if-no-files-found: error
   pack:
@@ -69,6 +94,16 @@ jobs:
       SOURCE: ${{ needs.identity.outputs.source }}
       BUILD_ID: ${{ needs.identity.outputs.build }}
     steps:
+      - name: Verify logical build identity belongs to this run
+        shell: bash
+        env:
+          BUILD_ID: ${{ needs.identity.outputs.build }}
+        run: |
+          set -e
+          [[ "$BUILD_ID" =~ ^[0-9]+\.[1-9][0-9]*$ ]]
+          test "${BUILD_ID%.*}" = "$GITHUB_RUN_ID"
+          test "${BUILD_ID##*.}" -le "$GITHUB_RUN_ATTEMPT"
+          printf 'Logical build %s; executing attempt %s\n' "$BUILD_ID" "$GITHUB_RUN_ATTEMPT"
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.identity.outputs.source }}
@@ -81,7 +116,7 @@ jobs:
           dotnet-version: '10.0.x'
       - uses: actions/download-artifact@v4
         with:
-          pattern: q1-native-${{ needs.identity.outputs.build }}-*
+          pattern: ${{ needs.identity.outputs.prefix }}-native-${{ needs.identity.outputs.build }}-*
           path: ${{ runner.temp }}/stage
           merge-multiple: true
       - name: Verify matched stage and reject incomplete/inconsistent direct pack
@@ -94,11 +129,20 @@ jobs:
         shell: bash
         run: python build/package.py pack "$RUNNER_TEMP/stage" "$VERSION" "$SOURCE" "$BUILD_ID" --output "$RUNNER_TEMP/candidate"
       - uses: actions/upload-artifact@v4
+        id: candidate
         with:
-          name: q1-candidate-${{ needs.identity.outputs.build }}
+          name: ${{ needs.identity.outputs.prefix }}-candidate-${{ needs.identity.outputs.build }}
           path: ${{ runner.temp }}/candidate/
           if-no-files-found: error
           retention-days: 30
+      - name: Record candidate download and provenance
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ steps.candidate.outputs.artifact-id }}
+          ARTIFACT_URL: ${{ steps.candidate.outputs.artifact-url }}
+        run: |
+          printf 'Candidate artifact %s: %s (30 day retention)\n' "$ARTIFACT_ID" "$ARTIFACT_URL" | tee -a "$GITHUB_STEP_SUMMARY"
+          python -c 'import json,sys; r=json.load(open(sys.argv[1])); print(json.dumps({k:v for k,v in r.items() if k!="natives"}, indent=2)); print(json.dumps({k:v["sha256"] for k,v in r["natives"].items()}, indent=2))' "$RUNNER_TEMP/candidate/qualification.json" | tee -a "$GITHUB_STEP_SUMMARY"
   consumer:
     needs: [identity, pack]
     strategy:
@@ -116,6 +160,16 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     steps:
+      - name: Verify logical build identity belongs to this run
+        shell: bash
+        env:
+          BUILD_ID: ${{ needs.identity.outputs.build }}
+        run: |
+          set -e
+          [[ "$BUILD_ID" =~ ^[0-9]+\.[1-9][0-9]*$ ]]
+          test "${BUILD_ID%.*}" = "$GITHUB_RUN_ID"
+          test "${BUILD_ID##*.}" -le "$GITHUB_RUN_ATTEMPT"
+          printf 'Logical build %s; executing attempt %s\n' "$BUILD_ID" "$GITHUB_RUN_ATTEMPT"
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.identity.outputs.source }}
@@ -128,26 +182,31 @@ jobs:
           dotnet-version: '10.0.x'
       - uses: actions/download-artifact@v4
         with:
-          name: q1-candidate-${{ needs.identity.outputs.build }}
+          name: ${{ needs.identity.outputs.prefix }}-candidate-${{ needs.identity.outputs.build }}
           path: ${{ runner.temp }}/candidate
       - if: startsWith(matrix.rid, 'linux-')
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev cmake g++ binutils
       - name: Independently restore, publish, run and exercise packaged transport
         shell: bash
+        env:
+          VERSION: ${{ needs.identity.outputs.version }}
+          SOURCE: ${{ needs.identity.outputs.source }}
+          BUILD_ID: ${{ needs.identity.outputs.build }}
         run: |
           set -o pipefail
           dotnet --info
-          python build/consumer.py "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/consumer" 2>&1 | tee "$RUNNER_TEMP/package-consumer.log"
+          python build/consumer.py "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/consumer" --expected-identity "$VERSION" "$SOURCE" "$BUILD_ID" 2>&1 | tee "$RUNNER_TEMP/package-consumer.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: q1-consumer-log-${{ needs.identity.outputs.build }}-${{ matrix.runner }}
+          name: ${{ needs.identity.outputs.prefix }}-consumer-log-${{ needs.identity.outputs.build }}-${{ matrix.runner }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/package-consumer.log
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: q1-consumer-${{ needs.identity.outputs.build }}-${{ matrix.runner }}
+          name: ${{ needs.identity.outputs.prefix }}-consumer-${{ needs.identity.outputs.build }}-${{ matrix.runner }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/consumer/
           if-no-files-found: error
           retention-days: 30
+

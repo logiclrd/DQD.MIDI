@@ -136,6 +136,25 @@ def inspect(path, rid, build):
     return result
 
 
+def check_release_linux_dependencies(rid, inspection):
+    """R1 must not silently raise the observed Q1 runtime requirements."""
+    deps = set(re.findall(r"Shared library: \[([^\]]+)\]", inspection["dependencies"]))
+    allowed = {"libasound.so.2", "libstdc++.so.6", "libc.so.6"}
+    if rid == "linux-arm64":
+        allowed.add("ld-linux-aarch64.so.1")
+    require(deps == allowed, f"{rid}: direct dependencies differ from Q1: {deps}")
+    ceilings = {"GLIBC": (2, 17), "GLIBCXX": (3, 4, 30), "CXXABI": (1, 3, 9), "ALSA": (0, 9)}
+    versions = re.findall(r"Name: (\S+)", inspection["symbol_versions"])
+    require(bool(versions), f"{rid}: missing ELF version requirements")
+    for version in versions:
+        m = re.fullmatch(r"(GLIBCXX|GLIBC|CXXABI|ALSA)_(\d+(?:\.\d+)*)", version)
+        require(m is not None, f"{rid}: unexpected version requirement {version}")
+        family, number = m.groups()
+        parts = tuple(map(int, number.split(".")))
+        require(parts <= ceilings[family], f"{rid}: {version} exceeds Q1 direct symbol requirements")
+    print(f"{rid}: direct ELF dependencies and version requirements within Q1 baseline: {sorted(set(versions))}")
+
+
 def provenance(version, sha, build_id):
     require(re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", version), "Invalid explicit version")
     require(re.fullmatch(r"[a-f0-9]{40}", sha), "Invalid source SHA")
@@ -161,12 +180,15 @@ def build_native(stage, version, sha, build_id, rid, work):
     require(len(files) == 1, f"Unexpected native build outputs: {files}")
     path = files[0].resolve()
     evidence = inspect(path, rid, work)
+    if version == "1.0.0" and rid.startswith("linux-"):
+        check_release_linux_dependencies(rid, evidence)
     # Windows library can be mapped until this invocation exits; copying is safe.
     target = stage / relative(rid)
     target.parent.mkdir(parents=True)
     shutil.copyfile(path, target)
     manifest = dict(common, rid=rid, path=relative(rid), sha256=digest(target.read_bytes()),
                     host=platform.platform(), architecture=platform.machine(),
+                    execution_attempt=os.environ.get("GITHUB_RUN_ATTEMPT", ""),
                     runner=os.environ.get("ImageOS", ""), runner_image=os.environ.get("ImageVersion", ""),
                     cmake=run("cmake", "--version", capture=True),
                     compiler_config="\n".join(p.read_text() for p in
@@ -197,12 +219,15 @@ def validate(stage, version, sha, build_id):
                 f"{rid}: non-production bootstrap")
         require(m["inspection"]["exports"] and m["inspection"]["dependencies"] and m["compiler_config"],
                 f"{rid}: missing native inspections")
+        if version == "1.0.0" and rid.startswith("linux-"):
+            check_release_linux_dependencies(rid, m["inspection"])
         manifests[rid] = m
     return manifests
 
 
 def verify_package(package, stage, version, sha, build_id):
     manifests = validate(stage, version, sha, build_id)
+    require(package.name == f"DQD.MIDI.{version}.nupkg", "Incorrect package filename")
     with zipfile.ZipFile(package) as z:
         names = z.namelist()
         require(len(names) == len(set(names)), "Duplicate ZIP members")
@@ -221,7 +246,8 @@ def verify_package(package, stage, version, sha, build_id):
             machine(data, rid)
         xml = ET.fromstring(z.read("DQD.MIDI.nuspec"))
         meta = xml.find("{*}metadata")
-        for key, value in {"id":"DQD.MIDI", "version":version, "readme":"README.md", "license":"MIT"}.items():
+        for key, value in {"id":"DQD.MIDI", "version":version, "readme":"README.md", "license":"MIT",
+                           "projectUrl":"https://github.com/logiclrd/DQD.MIDI"}.items():
             require(meta.findtext("{*}" + key) == value, f"Incorrect nuspec {key}")
         repo = meta.find("{*}repository")
         require(repo is not None and repo.get("commit") == sha and repo.get("type") == "git"
@@ -233,7 +259,7 @@ def verify_package(package, stage, version, sha, build_id):
         for file in ("README.md", "LICENSE.md"):
             require(z.read(file) == (ROOT / file).read_bytes(), f"Incorrect embedded {file}")
         managed = digest(z.read("lib/net10.0/DQD.MIDI.dll"))
-    record = dict(provenance(version, sha, build_id), package=package.name,
+    record = dict(provenance(version, sha, build_id), package=package.name, package_id="DQD.MIDI", size_bytes=package.stat().st_size,
                   sha256=digest(package.read_bytes()), managed_sha256=managed, natives=manifests)
     print(f"{package.name} SHA256={record['sha256']}")
     return record
@@ -249,6 +275,7 @@ def pack(stage, version, sha, build_id, output):
     packages = list(output.glob("*.nupkg"))
     require(len(packages) == 1, "Expected one actual nupkg")
     record = verify_package(packages[0], stage, version, sha, build_id)
+    record["managed_toolchain"] = run("dotnet", "--info", capture=True)
     (output / "qualification.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
 
 
@@ -276,3 +303,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

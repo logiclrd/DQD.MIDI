@@ -8,20 +8,25 @@ It is a transport, not a synthesizer, sequencer editor, scheduler or audio API.
 
 ## Install and deploy
 
-Q1 is candidate qualification, **not a public NuGet release**. Once you have
-the candidate feed (or the eventual published release), use a normal reference:
+The first stable release is **DQD.MIDI 1.0.0**. Publication is pending at the
+time this release-candidate source is prepared. Once the maintainer verifies the
+[public package listing](https://www.nuget.org/packages/DQD.MIDI/1.0.0), install
+with a normal reference:
 
 ```xml
-<PackageReference Include="DQD.MIDI" Version="VERSION" />
+<PackageReference Include="DQD.MIDI" Version="[1.0.0]" />
 ```
 
 ```sh
-dotnet add package DQD.MIDI --version VERSION --source /path/to/candidate-feed
+dotnet add package DQD.MIDI --version 1.0.0
 dotnet publish -c Release -r linux-x64 --self-contained true
 ```
 
-Replace VERSION with the exact candidate/release version and the RID with your
-target. The package is neutral `net10.0`; the native asset is selected by NuGet
+Before publication, test the exact qualified candidate from an extracted
+local feed using the isolated configuration in the
+[packaging guide](https://github.com/logiclrd/DQD.MIDI/blob/main/docs/packaging.md).
+The bracketed PackageReference pins exactly 1.0.0. Replace the example RID with
+your target. The package is neutral `net10.0`; the native asset is selected by NuGet
 and .NET. Use matching managed/native assets from the same package. Don't copy
 DLLs from another build into the application, install an interop resolver or
 mix independent library images in one process. A normal framework-dependent
@@ -32,15 +37,21 @@ musl and other RIDs/TFMs have not been qualified.
 | RID | System requirements |
 | --- | --- |
 | win-x64, win-arm64 | Unpackaged desktop with classic WinRT MIDI and system WinRT/COM infrastructure. No Windows MIDI Services, SDK, WinMM fallback or separate VC runtime required by design. |
-| linux-x64, linux-arm64 | Compatible glibc, libstdc++, libasound.so.2, accessible ALSA sequencer (usually /dev/snd/seq); no ALSA development headers, JACK, PipeWire, audio device or display needed. |
+| linux-x64, linux-arm64 | Compatible glibc, libstdc++ (Q1 direct symbols through GLIBCXX_3.4.30), libasound.so.2, accessible ALSA sequencer (usually /dev/snd/seq); no ALSA development headers, JACK, PipeWire, audio device or display needed. |
 | osx-x64, osx-arm64 | CoreMIDI, CoreFoundation and Foundation/system libraries; explicit first/exclusive process preparation and actual main-loop service on macOS 15+. |
 
-Earlier backend qualification includes Windows 10 build 19045 x64 desktop,
-Ubuntu 24.04 CI and real Linux x64 ALSA virtual traffic, and macOS 15/26 both
-architectures. These are **not minimum OS guarantees or package qualification
-results**. The package's actual ABI, imports, symbol floors and OS/runtime
-observations are recorded separately in the candidate manifest and
-[qualification ledger](https://github.com/logiclrd/DQD.MIDI/blob/main/docs/packaging.md).
+The exact Q1 prerelease package was qualified on six RIDs: Linux Ubuntu 24.04
+hosted loader and structured unavailable ALSA; Windows 2025 x64/Windows 11 ARM64
+hosted real inventory; macOS 15 and 26 real virtual exchange on both
+architectures. Q1 x64 desktop tests additionally exercised real virtual I/O
+on Ubuntu 26.04 (.NET 10.0.15, ALSA 1.2.15.3) and Windows 10 build 19045
+(.NET 10.0.16 with loopMIDI). No Linux/Windows ARM64 peer exchange or physical
+hardware qualification is claimed. FDD/SCD consumer tests used .NET 10.
+The stable 1.0.0 candidate must pass independent qualification with fresh assets;
+see the [qualification ledger](https://github.com/logiclrd/DQD.MIDI/blob/main/docs/packaging.md).
+The Q1 symbol requirements (GLIBC_2.17, GLIBCXX_3.4.30, CXXABI_1.3.9, ALSA_0.9)
+are necessary direct binary requirements, not tested minimum OS versions.
+The macOS 11.0 deployment target is not a guarantee of older OS or .NET support.
 An available native image is not proof of an available or accessible MIDI
 provider. An app can operate with MIDI unavailable.
 
@@ -184,7 +195,7 @@ for exact backend-specific limits and historical evidence.
 
 ## Console diagnostic
 
-The Q1 independent package job produces a standalone self-contained executable
+The independent package job produces a standalone self-contained executable
 in the diagnostic directory of each RID's consumer artifact. Extract it
 with all companions (on Unix restore executable permission with
 `chmod +x DQD.MIDI.Diagnostic` if necessary). From that directory, run
@@ -225,4 +236,7 @@ independently from PackageReference.
 See [packaging and qualification](https://github.com/logiclrd/DQD.MIDI/blob/main/docs/packaging.md)
 for staging paths, reproducible build commands, isolated consumer tests,
 artifact provenance, provider evidence and manual fixture instructions.
-Q1 never publishes to a feed or tags a release.
+The qualification workflow never pushes to a feed, tags a commit, or creates a
+release. See the [1.0.0 release record draft](https://github.com/logiclrd/DQD.MIDI/blob/main/docs/release-1.0.0.md)
+for scope, candidate evidence requirements and the manual upload boundary.
+
