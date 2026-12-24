@@ -10,7 +10,7 @@ It is a transport, not a synthesizer, sequencer editor, scheduler or audio API.
 
 See the [NuGet package README](docs/nuget/README.md) for installation,
 supported runtime identifiers and dependencies, initialization, MIDI input/output
-examples, endpoint and group semantics, and macOS host integration. That document
+examples, endpoint and group semantics, and portable host integration. That document
 is embedded as README.md in the package and shown on NuGet.org.
 
 The [transport contract](docs/transport.md) describes the full behavior.

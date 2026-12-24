@@ -6,7 +6,7 @@ voice messages, native ingress timestamps in the application's Stopwatch
 clock domain, observed endpoint presence and independent connection generations.
 It is a transport, not a synthesizer, sequencer editor, scheduler or audio API.
 
-## Installation and deployment
+## Installation
 
 Install from NuGet into your .NET 10 application:
 
@@ -21,66 +21,83 @@ To pin an exact version, use a bracketed PackageReference, for example:
 ```
 
 Choose the desired package version. DQD.MIDI targets `net10.0` and ships
-with native libraries for the six runtime identifiers (RIDs) below.
+with native libraries for the supported runtime identifiers (RIDs).
 NuGet and .NET select the appropriate native asset automatically. Use the
 managed and native assets from the same package; do not substitute native
 libraries, install a custom interop resolver, or mix independent copies
 of DQD.MIDI in one process.
 
-A framework-dependent application requires .NET 10 on the target machine.
-For self-contained application deployment, for example on Linux x64:
+## Application startup
 
-```sh
-dotnet publish -c Release -r linux-x64 --self-contained true
-```
+Use the same process initialization on every supported platform. Follow
+these requirements to keep application code portable:
 
-Substitute your target RID. Your application's self-contained deployment
-does not require an installed .NET SDK/runtime or native development tools.
-Trimming, native AOT, single-file deployment, musl and other RIDs/TFMs
-are outside the supported deployment configurations.
-
-| RID | System requirements |
-| --- | --- |
-| win-x64, win-arm64 | Unpackaged desktop with classic WinRT MIDI and system WinRT/COM infrastructure. No Windows MIDI Services, SDK, WinMM fallback or separate VC runtime required by design. |
-| linux-x64, linux-arm64 | Compatible glibc, libstdc++ (direct symbols through GLIBCXX_3.4.30), libasound.so.2, accessible ALSA sequencer (usually /dev/snd/seq); no ALSA development headers, JACK, PipeWire, audio device or display needed. |
-| osx-x64, osx-arm64 | CoreMIDI, CoreFoundation and Foundation/system libraries; explicit first/exclusive process preparation and actual main-loop service on macOS 15+. |
-
-The Linux native libraries directly require symbols through GLIBC_2.17,
-GLIBCXX_3.4.30, CXXABI_1.3.9 and ALSA_0.9. These are direct library
-requirements, not a minimum supported distribution; .NET and other system
-dependencies may impose further requirements. Use an OS supported by .NET 10
-and the applicable MIDI provider. An available native library does not imply
-an available or accessible MIDI provider. Applications can continue to
-operate with MIDI unavailable.
-
-## Initialize, select, receive and send
-
-On Windows/Linux you can call `TryCreate()` directly; preparation below
-checks native library compatibility without activating MIDI infrastructure
-on those platforms.
-On macOS prepare explicitly before any other same-process CoreMIDI user
-(including all application dependencies). The library must be the first and
-exclusive integration in that process, for its lifetime; other processes are
-unaffected. Supply the actual OS-main posting service on macOS 15 or later,
-and keep the actual native main event loop serviced. The service must enqueue
-the supplied action exactly once, promptly return, and not block waiting for
-the caller. The library does not retain it; a library success alone cannot
-prove that future native main-loop service or exclusive ownership is correct.
-
-Run blocking reception on an application-owned worker thread, not on the
-native main thread or a real-time audio thread. The following example uses
-application-provided selection, handling, cancellation and main-thread posting.
+1. Make DQD.MIDI the first and exclusive integration with native MIDI
+   services in your process, including application dependencies. Other
+   processes are unaffected.
+2. At startup, on the actual OS main thread, call
+   `MidiContext.TryInitializeProcess` with a main-thread dispatch service
+   (`Action<Action>`).
+3. The dispatch service must enqueue each supplied action exactly once for
+   execution on the actual OS main thread, then return promptly without
+   blocking for completion. Do not use an arbitrary synchronization context
+   or a worker thread as a substitute.
+4. Keep the native main event loop serviced for the lifetime of the
+   application. Run blocking reception and other long-running work on a
+   separate application-owned worker, never on the main event loop or a
+   real-time audio thread.
 
 ```csharp
 using DQD.MIDI;
 
-// PostToHostMain is the app's real main-thread dispatch service, not
-// a generic synchronization context. See host integration below.
+// On the actual OS main thread, as early as startup allows.
+// PostToHostMain(Action) is supplied by your application or host framework.
 var prep = MidiContext.TryInitializeProcess(PostToHostMain);
-if (prep.Error is { } preparationError) {
-    Console.WriteLine(preparationError.Diagnostic);
+if (!prep.IsInitialized) {
+    Console.WriteLine(prep.Error?.Diagnostic);
     return; // Disable MIDI only.
 }
+
+// Start the MIDI consumer on a worker; keep the native main loop running.
+```
+
+Preparation is explicit and idempotent. It checks native compatibility
+and activates process infrastructure where required. The library uses the
+dispatcher only if needed; it may perform preparation inline when already
+on the main thread. The dispatcher is not retained. No runtime-specific
+conditional is necessary.
+
+Successful preparation does not guarantee provider availability or verify
+ongoing event-loop service. There is no process preparation object to
+dispose; dispose each context and route separately.
+
+### GUI and headless hosts
+
+In a GUI application, use the host framework's asynchronous posting service
+to its actual OS main thread. For example, in Avalonia,
+`action => Dispatcher.UIThread.Post(action)` is suitable when the UI thread
+is the native main thread and the native platform event loop remains serviced.
+Perform initialization before any dependency opens native MIDI services.
+
+In a headless application, start from a synchronous entry point on the actual
+native main thread. If the host does not provide a posting service, provide
+a thread-safe queue of actions and service it on that thread in conjunction
+with the host OS's native main run loop. Merely draining a managed queue or
+using an async Main or Task.Run does not service the native event loop.
+Keep the loop running during input prompts, waits and other application work,
+using workers for blocking operations. DQD.MIDI does not supply an event
+loop or initialize a UI framework.
+
+## Create a context and use MIDI
+
+After successful process preparation, establish a context with `TryCreate()`.
+The following receive example is run on an application-owned worker. If a
+selection requires UI interaction, marshal that interaction through your
+application's dispatcher.
+
+```csharp
+using DQD.MIDI;
+
 var result = MidiContext.TryCreate();
 if (result.Context is not { } midi) {
     Console.WriteLine(result.Error?.Diagnostic);
@@ -93,7 +110,10 @@ using (midi) {
     // User chooses an actual immutable descriptor from this very snapshot.
     MidiEndpoint? inputEndpoint = SelectInput(snapshot.Endpoints);
     if (inputEndpoint is null) return;
-    using var input = midi.OpenInput(inputEndpoint, group: 0, cancellationToken: stop);
+    // The selected group must be addressable and not known unsupported.
+    int? selectedGroup = SelectGroup(inputEndpoint);
+    if (selectedGroup is not int group) return;
+    using var input = midi.OpenInput(inputEndpoint, group, cancellationToken: stop);
     try {
         while (!stop.IsCancellationRequested) {
             ulong observed = midi.ActivityVersion;
@@ -114,7 +134,7 @@ illustration belong to the consumer. For an explicitly selected output
 descriptor, use:
 
 ```csharp
-using var output = midi.OpenOutput(selectedOutput, group: 0);
+using var output = midi.OpenOutput(selectedOutput, group: selectedGroup);
 output.Send(new MidiMessage(0xc0, 42)); // C0 2A, Program Change on channel 0
 ```
 
@@ -129,10 +149,13 @@ stable `Terminal` for the first cause of retirement.
   `SamePresenceAs` compares presence within its original context; group epochs
   and connection generations further constrain selection. Lost observation
   requires explicit new selection and open, never reconnect by name or index.
-- Group addressability and directional knowledge differ. Windows/Linux
-  address only group zero without a UMP group header; macOS addresses 0–15
-  via MIDI 1.0 protocol UMP. Addressable Unknown can be attempted; known
-  Unsupported or unaddressable must not be opened. No group fallback.
+- Discover group availability from the selected endpoint, independently of
+  the platform. Each bit in `AddressableGroups` represents a group from 0 to
+  15 that can be addressed. `GetGroupSupport(group)` reports Supported,
+  Unsupported, or Unknown for that direction. Offer only addressable groups
+  that are not known Unsupported; an addressable Unknown group can be attempted.
+  Do not assume that additional groups exist, or that a group is supported
+  simply because it is addressable. No group fallback.
 - All seven families (80–EF), channels 0–15, exact original data bytes,
   duplicates, Note On with zero velocity, and 14-bit bend bytes preserved.
   C/D families have two bytes. No SysEx, SMF, MIDI 2.0 channel voice or
@@ -142,57 +165,81 @@ stable `Terminal` for the first cause of retirement.
   read order is not sorted/deduplicated or synchronized across devices.
 - Do not call blocking/allocating transport operations on a real-time audio
   thread. Use an app-owned consumer thread and hand off to your audio engine
-  through its own appropriate bounded real-time structure. No app callback
-  comes from the library. Native queues are bounded (64 endpoints, 64
+  through its own appropriate bounded real-time structure. MIDI events are
+  pulled, not delivered through application callbacks. Native queues are
+  bounded (64 endpoints, 64
   connections, 64 waits per context; 1,024 input records per route and 256
   topology records). Capacity, overflow and invalid history surface
   explicitly; read the first terminal, release application state and dispose.
-- Refresh is explicit; it does not drain topology history. Non-authoritative
-  inventory is unusable for routing. On macOS use actual main for a fresh
-  advisory manager read; off-main invalid mirror may return HistoryLost until
-  the main loop services recovery and the caller explicitly retries. Neither
-  Refresh nor context recreation can force unavailable provider publication.
+- Refresh is explicit; it does not drain topology history. Call
+  `midi.Refresh()` on the actual native main thread for the freshest available
+  provider metadata. Keep the main loop serviced, and retry explicitly if
+  `HistoryLost` indicates reconciliation is pending. Non-authoritative
+  inventory is unusable for routing. Neither refresh nor context recreation
+  can force the provider to publish unavailable metadata.
 - Provider ID/ref reuse before native loss ingress is an accepted identity
   safety limit, not an absolute physical-device identifier. Known loss is
   fenced at ingress; no stale route retargeting or retry of sends. The
   [transport contract](https://github.com/logiclrd/DQD.MIDI/blob/main/docs/transport.md)
   explains ordering, authority, teardown and recovery precisely.
 
-### Host integration on macOS
+### Provider and lifecycle caveats
 
-In a GUI, initialize as early as startup allows, before opening any MIDI
-dependency. Audit every component's initialization order. Use the GUI's
-actual native-main dispatcher (post, not synchronous invoke), with a running
-native event loop; if already on that thread preparation can run inline.
-For example, pass an Avalonia application's `action => Dispatcher.UIThread.Post(action)`
-*only if* the application establishes that its UI thread is the OS main
-thread and its native platform event loop remains serviced. The library
-does not initialize a UI framework or verify that assertion.
+Group support can remain Unknown. Providers may not publish every dynamic
+metadata update or endpoint disable as a removal. Observed metadata updates
+still invalidate affected groups. Individual unreadable observations may be
+omitted with an authoritative warning; ambiguous global history invalidates
+the inventory.
 
-In a headless console, use a synchronous entry point on the actual OS main
-thread and verify it with `pthread_main_np()`; service a host-owned queue and
-CoreFoundation's native main run loop (`CFRunLoopRunInMode` in default mode)
-there, while consuming on a separate worker. The application is responsible
-for keeping that loop running even during an input prompt or wait.
-An ordinary async Main or Task.Run alone is not a main-loop service.
-Windows/Linux do not use or retain the dispatcher. macOS preparation failure after anchor activation
-is fail-closed; restart the application if needed. The native anchor/image
-remain resident for process lifetime; contexts and routes dispose separately.
-
-### Provider-specific behavior
-
-macOS may report Unknown directional group support. Some providers do not
-publish dynamic function-block changes or represent a static disable as endpoint
-removal. Observed metadata updates still invalidate affected groups.
-Individual unreadable observations may be omitted with an authoritative warning;
-ambiguous global history invalidates the inventory. Initial CoreMIDI client
-creation has a bounded retry for a specific transient startup error; there is
-no automatic server restart or retry after activation. On Windows, if a canceled
-WinRT operation never terminates, its independent COM reference may be retained
-for the remainder of the process. The native library stays loaded.
+Native process infrastructure and library images may remain resident until
+process exit, independently of context disposal. Failed preparation after
+native activation may require restarting the process; context recreation
+does not reset process infrastructure. Cancel outstanding work and dispose
+routes and contexts when no longer needed. Do not assume that canceling a
+native provider operation guarantees its immediate termination.
 
 See [the transport contract](https://github.com/logiclrd/DQD.MIDI/blob/main/docs/transport.md)
-for the complete API behavior, and the platform-specific notes for
+for details of the public API's behavior, lifecycle and failure cases.
+
+## Deployment and runtime requirements
+
+For ordinary framework-dependent application deployment, install the
+appropriate .NET 10 runtime on the target machine. The package already
+contains the required native MIDI libraries; no native development tools
+or manual copying of libraries are needed.
+
+### Self-contained deployment (optional)
+
+If you want to distribute an application without requiring an installed
+.NET runtime, publish that application as self-contained for a target RID:
+
+```sh
+dotnet publish -c Release -r RID --self-contained true
+```
+
+Replace `RID` with the desired supported runtime identifier from the table below. This is an
+application publishing option, not a requirement for using DQD.MIDI.
+Trimming, native AOT, single-file deployment, musl and other RIDs/TFMs
+are outside the supported deployment configurations.
+
+### Supported runtime identifiers and system dependencies
+
+| RID | System requirements |
+| --- | --- |
+| win-x64, win-arm64 | Unpackaged desktop with classic WinRT MIDI and system WinRT/COM infrastructure. No Windows MIDI Services, SDK, WinMM fallback or separate VC runtime required by design. |
+| linux-x64, linux-arm64 | Compatible glibc, libstdc++ (direct symbols through GLIBCXX_3.4.30), libasound.so.2, accessible ALSA sequencer (usually /dev/snd/seq); no ALSA development headers, JACK, PipeWire, audio device or display needed. |
+| osx-x64, osx-arm64 | CoreMIDI, CoreFoundation and Foundation/system libraries. |
+
+The Linux native libraries directly require symbols through GLIBC_2.17,
+GLIBCXX_3.4.30, CXXABI_1.3.9 and ALSA_0.9. These are direct library
+requirements, not a minimum supported distribution; .NET and other system
+dependencies may impose further requirements. Use an OS supported by .NET 10
+and the applicable MIDI provider. An available native library does not imply
+an available or accessible MIDI provider. Applications can continue to
+operate with MIDI unavailable.
+
+These platform-specific dependencies and provider details do not change the
+application initialization and usage pattern described above. See the notes for
 [Linux](https://github.com/logiclrd/DQD.MIDI/blob/main/docs/backends/linux.md),
 [Windows](https://github.com/logiclrd/DQD.MIDI/blob/main/docs/backends/windows.md)
 and [macOS](https://github.com/logiclrd/DQD.MIDI/blob/main/docs/backends/macos.md).
